@@ -1,0 +1,1307 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  LayoutDashboard,
+  BookOpen,
+  FileWarning,
+  MessageSquare,
+  Wand2,
+  Settings,
+  Camera,
+} from 'lucide-react';
+import appIconUrl from './assets/app-icon.png';
+import { buildDemoSeedData } from './data/demoData';
+import { buildMistakeAnalyzePrompt, SHANGHAI_EXAM_NORMS } from './data/shanghaiRules';
+import { ERROR_CAUSES, KP_MAP } from './data/shanghaiTaxonomy';
+import {
+  AppSettingsState,
+  AppSnapshot,
+  AUTO_MISTAKE_PAPER_ID,
+  buildMistakeAutoPaper,
+  ChatSession,
+  DbChangeFingerprint,
+  DEFAULT_APP_SETTINGS,
+  getMistakeImages,
+  MergeSnapshotOptions,
+  MergeSummary,
+  MistakeRecord,
+  mistakeToQuestionBankItem,
+  PaperRecord,
+  PracticeSetRecord,
+  repository,
+  syncMissingMistakesToBank,
+} from './db/repository';
+import { buildScientificProfile } from './engine/bktDag';
+import { FsrsRating } from './engine/fsrs';
+import { QuestionBankItem } from './engine/irtPaperBuilder';
+import { applyMaterialYouTheme } from './theme/materialYou';
+import {
+  PrismNavItem,
+  PrismNavigationBar,
+  PrismNavigationDock,
+  PrismSidebar,
+  PrismTabViewport,
+} from './components/PrismUI';
+import { AnalysisQueueBar } from './components/AnalysisQueueBar';
+import { ClipboardBridgeSheet } from './components/ClipboardBridgeSheet';
+import { DashboardPage } from './pages/DashboardPage';
+import { PapersPage } from './pages/PapersPage';
+import { MistakesPage, MistakeNavIntent } from './pages/MistakesPage';
+import { ChatPage } from './pages/ChatPage';
+import { PracticePage } from './pages/PracticePage';
+import { SettingsPage } from './pages/SettingsPage';
+import { extractStemPreview, isMistakeDue } from './utils/mistakeGrouping';
+import { isAndroidApp } from './utils/platform';
+import { registerBackHandler } from './utils/backNavigation';
+import {
+  AiSettings,
+  antigravityBridgeApi,
+  buildAgyModelId,
+  ChatMistakePayload,
+  ClipboardTaskPacket,
+  DeepSeekReasoningEffort,
+  extractAndRepairJson,
+  formatErrorMessage,
+  formatSelectionSummary,
+  GeminiThinkingLevel,
+  MistakeAnalyzeSelection,
+  normalizeSelection,
+  runGeminiTask,
+} from './services/llmService';
+import {
+  AnalysisQueueJob,
+  AnalyzedMistakePayload,
+  buildMistakeRecordFromPayload,
+  moveQueuedJobByStep,
+  QueuedImageInput,
+  reorderQueuedJobs,
+} from './services/analysisQueue';
+
+export type TabId = 'dashboard' | 'papers' | 'mistakes' | 'chat' | 'practice' | 'settings';
+
+export interface GlobalTaskState {
+  status: 'idle' | 'running' | 'success' | 'error';
+  title: string;
+  detail: string;
+  startedAt?: number;
+  rateLimited?: boolean;
+  serviceUnavailable?: boolean;
+  actionTab?: TabId;
+  onFallbackDeepSeek?: () => void;
+  onFallbackClipboard?: () => void;
+}
+
+const TAB_TITLES: Record<TabId, string> = {
+  dashboard: '概览',
+  papers: '试卷库',
+  mistakes: '错题本',
+  chat: '对话',
+  practice: '组卷',
+  settings: '设置',
+};
+
+export function App() {
+  const [tab, setTab] = useState<TabId>('dashboard');
+  const [railExpanded, setRailExpanded] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [mistakeSubpageHidden, setMistakeSubpageHidden] = useState(false);
+  const [chatMobileNavVisible, setChatMobileNavVisible] = useState(false);
+  const [mistakeNavIntent, setMistakeNavIntent] = useState<MistakeNavIntent | null>(null);
+  const [pendingMistakeForChat, setPendingMistakeForChat] = useState<ChatMistakePayload | null>(null);
+  const [queueJobs, setQueueJobs] = useState<AnalysisQueueJob[]>([]);
+  const queueJobsRef = useRef<AnalysisQueueJob[]>([]);
+  queueJobsRef.current = queueJobs;
+  const cancelledJobIdsRef = useRef<Set<string>>(new Set());
+  const syncedRemoteMistakeIdsRef = useRef<Set<string>>(new Set());
+  const lastDbFingerprintRef = useRef<DbChangeFingerprint | null>(null);
+  const lastDbCheckAtRef = useRef<number>(0);
+  const [clipboardFallbackJob, setClipboardFallbackJob] = useState<AnalysisQueueJob | null>(null);
+
+  const [globalTask, setGlobalTask] = useState<GlobalTaskState>({
+    status: 'idle',
+    title: '',
+    detail: '',
+  });
+
+  const [snapshot, setSnapshot] = useState<AppSnapshot>({
+    settings: DEFAULT_APP_SETTINGS,
+    papers: [],
+    questions: [],
+    mistakes: [],
+    kpStates: {},
+    practiceSets: [],
+    chatSessions: [],
+  });
+
+  // 响应式判断：适配 Linux 桌面 / 红米 Note 13 竖屏 / 红米 Note 13 横屏
+  const [viewport, setViewport] = useState({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1024,
+    height: typeof window !== 'undefined' ? window.innerHeight : 768,
+  });
+
+  useEffect(() => {
+    const onResize = () =>
+      setViewport({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+
+  const isAndroid = useMemo(() => isAndroidApp(), []);
+  // >=600px 或横屏时启用左侧 Sidebar + 双栏分屏
+  const isLandscapeOrTablet = viewport.width >= 600 || (viewport.width > viewport.height && viewport.width >= 540);
+  const isDesktop = viewport.width >= 960;
+
+  const tabRef = useRef<TabId>(tab);
+  tabRef.current = tab;
+
+  useEffect(() => {
+    if (isAndroid && (tab === 'papers' || tab === 'practice')) {
+      setTab('dashboard');
+    }
+    if (tab !== 'mistakes') {
+      setMistakeSubpageHidden(false);
+    }
+    if (tab === 'chat') {
+      setChatMobileNavVisible(false);
+    }
+  }, [isAndroid, tab]);
+
+  useEffect(() => {
+    return registerBackHandler(20, () => {
+      if (tabRef.current !== 'dashboard') {
+        setTab('dashboard');
+        return true;
+      }
+      return false;
+    });
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const loaded = await repository.loadAll();
+        setSnapshot(loaded);
+        applyMaterialYouTheme(loaded.settings.theme);
+        if (!isAndroid) {
+          const fp = await repository.getDbChangeFingerprint();
+          if (fp) {
+            lastDbFingerprintRef.current = fp;
+            lastDbCheckAtRef.current = Date.now();
+          }
+        }
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    applyMaterialYouTheme(snapshot.settings.theme);
+  }, [snapshot.settings.theme]);
+
+  const profile = useMemo(
+    () => buildScientificProfile(snapshot.kpStates, snapshot.mistakes),
+    [snapshot.kpStates, snapshot.mistakes],
+  );
+
+  const dueMistakeCount = useMemo(
+    () => snapshot.mistakes.filter((m) => isMistakeDue(m)).length,
+    [snapshot.mistakes],
+  );
+
+  const navItems: PrismNavItem<TabId>[] = useMemo(() => {
+    const all: PrismNavItem<TabId>[] = [
+      { id: 'dashboard', label: '概览', icon: LayoutDashboard },
+      { id: 'papers', label: '试卷库', icon: BookOpen },
+      { id: 'mistakes', label: '错题本', icon: FileWarning, badgeCount: dueMistakeCount || undefined },
+      { id: 'chat', label: '对话', icon: MessageSquare },
+      { id: 'practice', label: '组卷', icon: Wand2 },
+      { id: 'settings', label: '设置', icon: Settings },
+    ];
+    return isAndroid
+      ? all.filter(
+          (it) =>
+            it.id === 'dashboard' ||
+            it.id === 'mistakes' ||
+            it.id === 'chat' ||
+            it.id === 'settings',
+        )
+      : all;
+  }, [dueMistakeCount, isAndroid]);
+
+  const refreshFromDesktopDb = useCallback(async (force = false) => {
+    if (isAndroid) return;
+    const now = Date.now();
+    if (!force && now - lastDbCheckAtRef.current < 1500) {
+      return;
+    }
+    lastDbCheckAtRef.current = now;
+    try {
+      const fp = await repository.getDbChangeFingerprint();
+      const prevFp = lastDbFingerprintRef.current;
+      if (!force && fp && prevFp && fp.combined === prevFp.combined) {
+        return;
+      }
+      const needPapers = force || !fp || !prevFp || fp.paperSig !== prevFp.paperSig;
+      const reloaded = await repository.reloadMistakesAndKpStates({
+        includePapers: needPapers,
+      });
+      if (!reloaded) return;
+      if (fp) {
+        lastDbFingerprintRef.current = fp;
+      }
+      setSnapshot((prev) => ({
+        ...prev,
+        papers: reloaded.papers ?? prev.papers,
+        questions: reloaded.questions ?? prev.questions,
+        mistakes: reloaded.mistakes,
+        kpStates: reloaded.kpStates,
+      }));
+    } catch {
+      // ignore reload failures
+    }
+  }, [isAndroid]);
+
+  useEffect(() => {
+    if (isAndroid) return;
+    const onFocus = () => void refreshFromDesktopDb();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshFromDesktopDb();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [isAndroid, refreshFromDesktopDb]);
+
+  useEffect(() => {
+    if (!isAndroid && (tab === 'mistakes' || tab === 'dashboard')) {
+      void refreshFromDesktopDb();
+    }
+  }, [isAndroid, tab, refreshFromDesktopDb]);
+
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+
+  const handleUpdateSettings = useCallback(async (next: AppSettingsState) => {
+    await repository.saveSettings(next);
+    setSnapshot((prev) => ({ ...prev, settings: next }));
+  }, []);
+
+  const handleUpdateAiSettings = useCallback(async (patch: Partial<AiSettings>) => {
+    const cur = snapshotRef.current;
+    const next: AppSettingsState = {
+      ...cur.settings,
+      ai: { ...cur.settings.ai, ...patch },
+    };
+    await repository.saveSettings(next);
+    setSnapshot((prev) => ({ ...prev, settings: next }));
+  }, []);
+
+  const handleImportDemo = useCallback(
+    async (mode: 'merge' | 'overwrite' = 'merge'): Promise<MergeSummary | null> => {
+      const demo = buildDemoSeedData();
+      const cur = snapshotRef.current;
+      if (mode === 'overwrite') {
+        const nextSnap: AppSnapshot = {
+          ...cur,
+          papers: demo.papers,
+          questions: demo.questions,
+          mistakes: demo.mistakes,
+          kpStates: demo.kpStates,
+        };
+        await repository.restoreSnapshot(nextSnap);
+        setSnapshot(nextSnap);
+        return null;
+      }
+      const { merged, summary } = await repository.mergeSnapshot(
+        cur,
+        {
+          papers: demo.papers,
+          questions: demo.questions,
+          mistakes: demo.mistakes,
+          kpStates: demo.kpStates,
+        },
+        { importSettings: false, syncMistakesToBank: true },
+      );
+      setSnapshot(merged);
+      return summary;
+    },
+    [],
+  );
+
+  const handleImportDemoMerge = useCallback(() => {
+    void handleImportDemo('merge');
+  }, [handleImportDemo]);
+
+  const handleMergeSnapshot = useCallback(
+    async (
+      incoming: Partial<AppSnapshot>,
+      options: MergeSnapshotOptions = {},
+    ): Promise<MergeSummary> => {
+      const { merged, summary } = await repository.mergeSnapshot(
+        snapshotRef.current,
+        incoming,
+        options,
+      );
+      setSnapshot(merged);
+      return summary;
+    },
+    [],
+  );
+
+  const handleSyncMistakesToBank = useCallback(async (): Promise<number> => {
+    const cur = snapshotRef.current;
+    const { papers, questions, addedCount } = syncMissingMistakesToBank(
+      cur.papers,
+      cur.questions,
+      cur.mistakes,
+    );
+    if (addedCount > 0) {
+      const nextSnap: AppSnapshot = { ...cur, papers, questions };
+      await repository.restoreSnapshot(nextSnap);
+      setSnapshot(nextSnap);
+    }
+    return addedCount;
+  }, []);
+
+  const handleSavePaper = useCallback(async (paper: PaperRecord, qs: QuestionBankItem[]) => {
+    await repository.savePaperWithQuestions(paper, qs);
+    setSnapshot((prev) => ({
+      ...prev,
+      papers: [paper, ...prev.papers.filter((p) => p.id !== paper.id)],
+      questions: [...qs, ...prev.questions.filter((q) => q.paperId !== paper.id)],
+    }));
+  }, []);
+
+  const handleDeletePaper = useCallback(async (paperId: string) => {
+    await repository.deletePaper(paperId);
+    setSnapshot((prev) => ({
+      ...prev,
+      papers: prev.papers.filter((p) => p.id !== paperId),
+      questions: prev.questions.filter((q) => q.paperId !== paperId),
+    }));
+  }, []);
+
+  const handleUpdateQuestion = useCallback(async (q: QuestionBankItem) => {
+    await repository.upsertQuestion(q);
+    setSnapshot((prev) => ({
+      ...prev,
+      questions: prev.questions.map((x) => (x.id === q.id ? q : x)),
+    }));
+  }, []);
+
+  const handleAddMistake = useCallback(async (m: MistakeRecord, syncToBank = true) => {
+    const cur = snapshotRef.current;
+    const nextKpStates = await repository.saveMistakeAndUpdateState(m, cur.kpStates);
+    let nextPapers = cur.papers;
+    let nextQuestions = cur.questions;
+
+    if (syncToBank) {
+      const existingAutoPaper = cur.papers.find((p) => p.id === AUTO_MISTAKE_PAPER_ID);
+      const autoPaper = existingAutoPaper ?? buildMistakeAutoPaper(m.createdAt);
+      const existingAutoCount = cur.questions.filter(
+        (q) => q.paperId === AUTO_MISTAKE_PAPER_ID,
+      ).length;
+      const bankItem = mistakeToQuestionBankItem(m, existingAutoCount + 1);
+      const updatedAutoQs = [bankItem, ...cur.questions.filter((q) => q.paperId === AUTO_MISTAKE_PAPER_ID)];
+      await repository.savePaperWithQuestions(autoPaper, updatedAutoQs);
+      nextPapers = [autoPaper, ...cur.papers.filter((p) => p.id !== AUTO_MISTAKE_PAPER_ID)];
+      nextQuestions = [bankItem, ...cur.questions.filter((q) => q.id !== bankItem.id)];
+    }
+
+    setSnapshot((prev) => ({
+      ...prev,
+      papers: nextPapers,
+      questions: nextQuestions,
+      mistakes: [m, ...prev.mistakes],
+      kpStates: nextKpStates,
+    }));
+  }, []);
+
+  const handleReviewFsrs = useCallback(async (m: MistakeRecord, rating: FsrsRating) => {
+    const { mistake, kpStates } = await repository.reviewMistakeFsrs(
+      m,
+      rating,
+      snapshotRef.current.kpStates,
+    );
+    setSnapshot((prev) => ({
+      ...prev,
+      mistakes: prev.mistakes.map((x) => (x.id === mistake.id ? mistake : x)),
+      kpStates,
+    }));
+  }, []);
+
+  const handleDeleteMistake = useCallback(async (id: string) => {
+    await repository.deleteMistake(id);
+    setSnapshot((prev) => ({
+      ...prev,
+      mistakes: prev.mistakes.filter((m) => m.id !== id),
+    }));
+  }, []);
+
+  const handleUpdateMistake = useCallback(async (m: MistakeRecord) => {
+    await repository.updateMistake(m);
+    setSnapshot((prev) => ({
+      ...prev,
+      mistakes: prev.mistakes.map((x) => (x.id === m.id ? m : x)),
+    }));
+  }, []);
+
+  const handleSavePracticeSet = useCallback(async (ps: PracticeSetRecord) => {
+    await repository.savePracticeSet(ps);
+    setSnapshot((prev) => ({
+      ...prev,
+      practiceSets: [ps, ...prev.practiceSets.filter((x) => x.id !== ps.id)],
+    }));
+  }, []);
+
+  const handleRestoreSnapshot = useCallback(async (snap: AppSnapshot) => {
+    await repository.restoreSnapshot(snap);
+    setSnapshot(snap);
+  }, []);
+
+  const switchToClipboardMode = useCallback(() => {
+    const cur = snapshotRef.current;
+    void handleUpdateSettings({
+      ...cur.settings,
+      ai: { ...cur.settings.ai, mode: 'clipboard' },
+    });
+  }, [handleUpdateSettings]);
+
+  const handleNavigateMistakes = useCallback((intent: Omit<MistakeNavIntent, 'nonce'>) => {
+    setMistakeNavIntent({
+      ...intent,
+      nonce: Date.now() + Math.random(),
+    });
+    setTab('mistakes');
+  }, []);
+
+  const handleSaveChatSession = useCallback(async (session: ChatSession) => {
+    await repository.saveChatSession(session);
+    setSnapshot((prev) => {
+      const prevList = prev.chatSessions ?? [];
+      const nextList = [session, ...prevList.filter((s) => s.id !== session.id)].sort(
+        (a, b) => b.updatedAt - a.updatedAt,
+      );
+      return { ...prev, chatSessions: nextList };
+    });
+  }, []);
+
+  const handleDeleteChatSession = useCallback(async (sessionId: string) => {
+    await repository.deleteChatSession(sessionId);
+    setSnapshot((prev) => ({
+      ...prev,
+      chatSessions: (prev.chatSessions ?? []).filter((s) => s.id !== sessionId),
+    }));
+  }, []);
+
+  const handleAddMistakeToChat = useCallback((m: MistakeRecord) => {
+    const kpName = KP_MAP[m.primaryKpId]?.name ?? m.primaryKpId;
+    const causeLabel = ERROR_CAUSES[m.errorCause]?.label ?? m.errorCause;
+    setPendingMistakeForChat({
+      mistakeId: m.id,
+      title: m.title,
+      primaryKpId: m.primaryKpId,
+      kpName,
+      errorCause: causeLabel,
+      stemLatex: m.stemLatex,
+      images: getMistakeImages(m),
+      shanghaiSolutionMd: m.shanghaiSolutionMd,
+      finalAnswer: m.finalAnswer || '',
+    });
+    setChatMobileNavVisible(false);
+    setTab('chat');
+  }, []);
+
+  const runLocalApiQueueJob = useCallback(
+    async (job: AnalysisQueueJob) => {
+      const aiSettings = snapshotRef.current.settings.ai;
+      try {
+        const promptText = buildMistakeAnalyzePrompt(
+          job.userNote || undefined,
+          job.images.length || 1,
+          {
+            enableCodeExecution: job.provider === 'api' && job.enableCodeExecution,
+            confirmedStemLatex: job.confirmedStemLatex,
+          },
+        );
+        const mediaBlocks = job.images.map((img) => ({
+          type: 'image',
+          data: img.base64,
+          mime_type: img.mimeType,
+        }));
+
+        const { data, codeLogs, modelUsed, retryCount, codeExecutionUsed } =
+          await runGeminiTask<AnalyzedMistakePayload>({
+            settings: aiSettings,
+            promptText,
+            systemInstruction: SHANGHAI_EXAM_NORMS,
+            mediaBlocks,
+            thinkingLevel:
+              job.provider === 'api' ? (job.effort as GeminiThinkingLevel) : undefined,
+            deepseekReasoningEffort:
+              job.provider === 'deepseek' ? (job.effort as DeepSeekReasoningEffort) : undefined,
+            overrideModel: job.modelId,
+            useCodeExecution: job.provider === 'api' && job.enableCodeExecution,
+            forceEngine: job.provider === 'deepseek' ? 'deepseek' : 'api',
+          });
+
+        if (cancelledJobIdsRef.current.has(job.id)) return;
+        if (job.confirmedStemLatex) {
+          data.stem_latex = job.confirmedStemLatex;
+        }
+        const { record } = buildMistakeRecordFromPayload({
+          payload: data,
+          codeLogs,
+          rawImageDataUrls: job.images.map((u) => u.dataUrl),
+          meta: {
+            modelUsed: modelUsed || job.modelLabel,
+            retryCount,
+            codeExecutionUsed,
+            usedDeepSeekFallback: false,
+          },
+        });
+        if (cancelledJobIdsRef.current.has(job.id)) return;
+
+        await handleAddMistake(record, job.syncToBank);
+        setQueueJobs((prev) =>
+          prev.map((x) =>
+            x.id === job.id
+              ? {
+                  ...x,
+                  status: 'completed',
+                  finishedAt: Date.now(),
+                  stemPreview: extractStemPreview(record.stemLatex, 64),
+                  progressText: '解析完成并已写入错题本',
+                  resultMistakeId: record.id,
+                  resultRecord: record,
+                }
+              : x,
+          ),
+        );
+      } catch (err) {
+        if (cancelledJobIdsRef.current.has(job.id)) return;
+        const msg = formatErrorMessage(err);
+        setQueueJobs((prev) =>
+          prev.map((x) =>
+            x.id === job.id
+              ? {
+                  ...x,
+                  status: 'failed',
+                  finishedAt: Date.now(),
+                  errorMsg: msg,
+                  rateLimited: msg.startsWith('RATE_LIMITED:'),
+                  serviceUnavailable: msg.startsWith('SERVICE_UNAVAILABLE:'),
+                  progressText: '解析失败',
+                }
+              : x,
+          ),
+        );
+      }
+    },
+    [handleAddMistake],
+  );
+
+  const enqueueNewJobObject = useCallback(
+    async (job: AnalysisQueueJob) => {
+      cancelledJobIdsRef.current.delete(job.id);
+      setQueueJobs((prev) => [...prev, job]);
+
+      if (job.provider === 'api' || job.provider === 'deepseek') {
+        void runLocalApiQueueJob(job);
+        return;
+      }
+
+      if (job.provider === 'antigravity') {
+        try {
+          await antigravityBridgeApi.enqueueJob(snapshotRef.current.settings.ai, {
+            jobId: job.id,
+            modelId: job.modelId,
+            modelLabel: job.modelLabel,
+            effort: job.effort,
+            effortLabel: job.effortLabel,
+            userNote: job.userNote,
+            confirmedStemLatex: job.confirmedStemLatex,
+            images: job.images,
+            syncToBank: job.syncToBank,
+          });
+          if (cancelledJobIdsRef.current.has(job.id)) {
+            void antigravityBridgeApi.cancelJob(snapshotRef.current.settings.ai, job.id);
+            return;
+          }
+          setQueueJobs((prev) =>
+            prev.map((x) =>
+              x.id === job.id ? { ...x, remoteJobId: job.id } : x,
+            ),
+          );
+        } catch (err) {
+          const msg = formatErrorMessage(err);
+          setQueueJobs((prev) =>
+            prev.map((x) =>
+              x.id === job.id
+                ? {
+                    ...x,
+                    status: 'failed',
+                    finishedAt: Date.now(),
+                    errorMsg: `连接电脑端 Antigravity 队列失败：${msg}`,
+                    progressText: '入队失败',
+                  }
+                : x,
+            ),
+          );
+        }
+      }
+    },
+    [runLocalApiQueueJob],
+  );
+
+  const handleEnqueueMistakeJob = useCallback(
+    (input: {
+      selection: MistakeAnalyzeSelection;
+      userNote: string;
+      confirmedStemLatex?: string;
+      images: QueuedImageInput[];
+      enableCodeExecution: boolean;
+      syncToBank: boolean;
+    }) => {
+      const aiSettings = snapshotRef.current.settings.ai;
+      const summary = formatSelectionSummary(input.selection);
+      const isAgy = input.selection.provider === 'antigravity';
+      const modelId = isAgy
+        ? buildAgyModelId(
+            input.selection.model,
+            input.selection.effort,
+            aiSettings.antigravityModelsCache,
+          )
+        : input.selection.model;
+      const stemPreview = input.confirmedStemLatex?.trim()
+        ? extractStemPreview(input.confirmedStemLatex, 64)
+        : input.userNote.trim()
+          ? input.userNote.replace(/\s+/g, ' ').trim().slice(0, 64)
+          : `待识图（${input.images.length} 张图片）`;
+
+      const job: AnalysisQueueJob = {
+        id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        provider: input.selection.provider,
+        modelId,
+        modelLabel: summary.modelLabel,
+        effort: input.selection.effort,
+        effortLabel: summary.effortLabel,
+        status: isAgy ? 'queued' : 'running',
+        createdAt: Date.now(),
+        startedAt: isAgy ? undefined : Date.now(),
+        stemPreview,
+        progressText: isAgy
+          ? '正在发送到电脑端 Antigravity FIFO 队列...'
+          : `正在并发调用 ${summary.modelLabel} 进行解析与验算...`,
+        userNote: input.userNote,
+        confirmedStemLatex: input.confirmedStemLatex,
+        enableCodeExecution: input.enableCodeExecution,
+        syncToBank: input.syncToBank,
+        images: input.images,
+      };
+      void enqueueNewJobObject(job);
+    },
+    [enqueueNewJobObject],
+  );
+
+  const hasActiveAgyJobs = useMemo(
+    () =>
+      queueJobs.some(
+        (j) =>
+          j.provider === 'antigravity' && (j.status === 'queued' || j.status === 'running'),
+      ),
+    [queueJobs],
+  );
+
+  useEffect(() => {
+    if (!hasActiveAgyJobs) return;
+    let disposed = false;
+
+    const pollQueue = async () => {
+      try {
+        const res = await antigravityBridgeApi.getQueue(snapshotRef.current.settings.ai);
+        if (disposed || !res.ok || !Array.isArray(res.jobs)) return;
+        const remoteMap = new Map<string, Record<string, unknown>>();
+        for (const r of res.jobs) {
+          if (typeof r.id === 'string') {
+            remoteMap.set(r.id, r);
+          }
+        }
+
+        const recordsToPersist: MistakeRecord[] = [];
+        let needDesktopReload = false;
+
+        for (const j of queueJobsRef.current) {
+          if (j.provider !== 'antigravity') continue;
+          const r = remoteMap.get(j.remoteJobId ?? j.id);
+          if (!r) continue;
+          if (r.status === 'completed' && r.record && typeof r.record === 'object') {
+            const rec = r.record as MistakeRecord;
+            if (!syncedRemoteMistakeIdsRef.current.has(rec.id)) {
+              syncedRemoteMistakeIdsRef.current.add(rec.id);
+              if (isAndroid) {
+                if (!snapshotRef.current.mistakes.some((m) => m.id === rec.id)) {
+                  recordsToPersist.push(rec);
+                }
+              } else {
+                needDesktopReload = true;
+              }
+            }
+          }
+        }
+
+        setQueueJobs((prev) =>
+          prev.map((j) => {
+            if (j.provider !== 'antigravity') return j;
+            const r = remoteMap.get(j.remoteJobId ?? j.id);
+            if (!r) return j;
+            if (cancelledJobIdsRef.current.has(j.id) && r.status !== 'completed') {
+              return j;
+            }
+            const nextStatus =
+              typeof r.status === 'string'
+                ? (r.status as AnalysisQueueJob['status'])
+                : j.status;
+            const rec =
+              r.record && typeof r.record === 'object' ? (r.record as MistakeRecord) : j.resultRecord;
+            return {
+              ...j,
+              status: nextStatus,
+              startedAt: typeof r.startedAt === 'number' ? r.startedAt : j.startedAt,
+              finishedAt: typeof r.finishedAt === 'number' ? r.finishedAt : j.finishedAt,
+              stemPreview:
+                typeof r.stemPreview === 'string' && r.stemPreview.trim()
+                  ? r.stemPreview
+                  : j.stemPreview,
+              progressText:
+                typeof r.progressText === 'string' ? r.progressText : j.progressText,
+              errorMsg: typeof r.errorMsg === 'string' ? r.errorMsg : j.errorMsg,
+              resultMistakeId: rec?.id ?? j.resultMistakeId,
+              resultRecord: rec,
+            };
+          }),
+        );
+
+        for (const rec of recordsToPersist) {
+          await handleAddMistake(rec, false);
+        }
+        if (needDesktopReload) {
+          await refreshFromDesktopDb(true);
+        }
+      } catch {
+        // tolerate transient LAN polling timeouts
+      }
+    };
+
+    const timer = window.setInterval(() => void pollQueue(), 1200);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [hasActiveAgyJobs, handleAddMistake, isAndroid, refreshFromDesktopDb]);
+
+  const handleCancelJob = useCallback((jobId: string) => {
+    cancelledJobIdsRef.current.add(jobId);
+    const target = queueJobsRef.current.find((j) => j.id === jobId);
+    setQueueJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              status: 'cancelled',
+              finishedAt: Date.now(),
+              progressText: '已取消解析',
+            }
+          : j,
+      ),
+    );
+    if (target?.provider === 'antigravity') {
+      void antigravityBridgeApi.cancelJob(
+        snapshotRef.current.settings.ai,
+        target.remoteJobId ?? target.id,
+      );
+    }
+  }, []);
+
+  const syncRemoteAgyOrder = useCallback((nextJobs: AnalysisQueueJob[]) => {
+    const orderedIds = nextJobs
+      .filter((j) => j.provider === 'antigravity' && j.status === 'queued')
+      .map((j) => j.remoteJobId ?? j.id);
+    if (orderedIds.length > 0) {
+      void antigravityBridgeApi.reorderJobs(snapshotRef.current.settings.ai, orderedIds);
+    }
+  }, []);
+
+  const handleMoveJob = useCallback(
+    (jobId: string, action: 'up' | 'down' | 'top') => {
+      const next = moveQueuedJobByStep(queueJobsRef.current, jobId, action);
+      setQueueJobs(next);
+      syncRemoteAgyOrder(next);
+    },
+    [syncRemoteAgyOrder],
+  );
+
+  const handleReorderQueued = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      const next = reorderQueuedJobs(queueJobsRef.current, fromIdx, toIdx);
+      setQueueJobs(next);
+      syncRemoteAgyOrder(next);
+    },
+    [syncRemoteAgyOrder],
+  );
+
+  const handleRetryJob = useCallback(
+    (oldJob: AnalysisQueueJob) => {
+      const isAgy = oldJob.provider === 'antigravity';
+      const newJob: AnalysisQueueJob = {
+        ...oldJob,
+        id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        status: isAgy ? 'queued' : 'running',
+        createdAt: Date.now(),
+        startedAt: isAgy ? undefined : Date.now(),
+        finishedAt: undefined,
+        errorMsg: undefined,
+        rateLimited: undefined,
+        serviceUnavailable: undefined,
+        remoteJobId: undefined,
+        resultMistakeId: undefined,
+        resultRecord: undefined,
+        progressText: isAgy
+          ? '正在重新发送到电脑端队列...'
+          : `正在重新并发调用 ${oldJob.modelLabel} 解析...`,
+      };
+      setQueueJobs((prev) => prev.filter((x) => x.id !== oldJob.id));
+      void enqueueNewJobObject(newJob);
+    },
+    [enqueueNewJobObject],
+  );
+
+  const handleClearFinishedJobs = useCallback(() => {
+    setQueueJobs((prev) =>
+      prev.filter((j) => j.status === 'queued' || j.status === 'running'),
+    );
+  }, []);
+
+  const clipboardPacketForFallback = useMemo<ClipboardTaskPacket | null>(() => {
+    if (!clipboardFallbackJob) return null;
+    const promptText = buildMistakeAnalyzePrompt(
+      clipboardFallbackJob.userNote || undefined,
+      clipboardFallbackJob.images.length || 1,
+      {
+        enableCodeExecution: false,
+        confirmedStemLatex: clipboardFallbackJob.confirmedStemLatex,
+      },
+    );
+    return {
+      title: '转用剪贴板完成错题解析',
+      promptText,
+      attachmentHint:
+        clipboardFallbackJob.images.length > 1
+          ? `请点「一键复制 Prompt」，附上这 ${clipboardFallbackJob.images.length} 张错题图片发送给 AI，再粘贴 JSON 回来。`
+          : '请点「一键复制 Prompt」，附上错题图片发送给 AI，再粘贴 JSON 回来。',
+    };
+  }, [clipboardFallbackJob]);
+
+  const floatingNav = snapshot.settings.theme.floatingNav ?? true;
+  const tabAnimation = snapshot.settings.theme.tabAnimation ?? 'slide';
+
+  const dashboardTabActive = isAndroid || !isLandscapeOrTablet ? tab === 'dashboard' : true;
+  const mistakesTabActive = isAndroid || !isLandscapeOrTablet ? tab === 'mistakes' : false;
+  const settingsTabActive = isAndroid || !isLandscapeOrTablet ? tab === 'settings' : false;
+  const chatTabActive = tab === 'chat';
+
+  const activeMistakeSelSummary = useMemo(() => {
+    const sel = normalizeSelection(
+      snapshot.settings.ai.lastMistakeSelection,
+      snapshot.settings.ai,
+      true,
+    );
+    return formatSelectionSummary(sel);
+  }, [snapshot.settings.ai]);
+
+  const activeChatSelSummary = useMemo(() => {
+    const sel = normalizeSelection(snapshot.settings.ai.lastChatSelection, snapshot.settings.ai);
+    return formatSelectionSummary(sel);
+  }, [snapshot.settings.ai]);
+
+  const dashboardContent = useMemo(
+    () => (
+      <DashboardPage
+        profile={profile}
+        papers={snapshot.papers}
+        questions={snapshot.questions}
+        mistakes={snapshot.mistakes}
+        isMobileApp={isAndroid}
+        isTabActive={dashboardTabActive}
+        onNavigate={setTab}
+        onNavigateMistakes={handleNavigateMistakes}
+        onImportDemo={handleImportDemoMerge}
+      />
+    ),
+    [
+      profile,
+      snapshot.papers,
+      snapshot.questions,
+      snapshot.mistakes,
+      isAndroid,
+      dashboardTabActive,
+      handleNavigateMistakes,
+      handleImportDemoMerge,
+    ],
+  );
+
+  const papersContent = useMemo(
+    () => (
+      <PapersPage
+        aiSettings={snapshot.settings.ai}
+        papers={snapshot.papers}
+        questions={snapshot.questions}
+        onSavePaper={handleSavePaper}
+        onDeletePaper={handleDeletePaper}
+        onUpdateQuestion={handleUpdateQuestion}
+        onSwitchToClipboardMode={switchToClipboardMode}
+        onTaskUpdate={setGlobalTask}
+      />
+    ),
+    [
+      snapshot.settings.ai,
+      snapshot.papers,
+      snapshot.questions,
+      handleSavePaper,
+      handleDeletePaper,
+      handleUpdateQuestion,
+      switchToClipboardMode,
+    ],
+  );
+
+  const mistakesContent = useMemo(
+    () => (
+      <MistakesPage
+        aiSettings={snapshot.settings.ai}
+        mistakes={snapshot.mistakes}
+        kpStates={snapshot.kpStates}
+        isSplitLayout={isLandscapeOrTablet}
+        isMobileApp={isAndroid}
+        isTabActive={mistakesTabActive}
+        navIntent={mistakeNavIntent}
+        onSubpageModeChange={setMistakeSubpageHidden}
+        onAddMistake={handleAddMistake}
+        onUpdateMistake={handleUpdateMistake}
+        onReviewFsrs={handleReviewFsrs}
+        onDeleteMistake={handleDeleteMistake}
+        onUpdateAiSettings={handleUpdateAiSettings}
+        onEnqueueMistakeJob={handleEnqueueMistakeJob}
+        onAddMistakeToChat={handleAddMistakeToChat}
+        onTaskUpdate={setGlobalTask}
+      />
+    ),
+    [
+      snapshot.settings.ai,
+      snapshot.mistakes,
+      snapshot.kpStates,
+      isLandscapeOrTablet,
+      isAndroid,
+      mistakesTabActive,
+      mistakeNavIntent,
+      handleAddMistake,
+      handleUpdateMistake,
+      handleReviewFsrs,
+      handleDeleteMistake,
+      handleUpdateAiSettings,
+      handleEnqueueMistakeJob,
+      handleAddMistakeToChat,
+    ],
+  );
+
+  const chatContent = useMemo(
+    () => (
+      <ChatPage
+        aiSettings={snapshot.settings.ai}
+        sessions={snapshot.chatSessions ?? []}
+        isTabActive={chatTabActive}
+        isMobilePortrait={!isLandscapeOrTablet}
+        mobileNavVisible={chatMobileNavVisible}
+        onToggleMobileNav={setChatMobileNavVisible}
+        pendingMistakeContext={pendingMistakeForChat}
+        onConsumePendingMistake={() => setPendingMistakeForChat(null)}
+        onSaveSession={handleSaveChatSession}
+        onDeleteSession={handleDeleteChatSession}
+        onUpdateAiSettings={handleUpdateAiSettings}
+      />
+    ),
+    [
+      snapshot.settings.ai,
+      snapshot.chatSessions,
+      chatTabActive,
+      isLandscapeOrTablet,
+      chatMobileNavVisible,
+      pendingMistakeForChat,
+      handleSaveChatSession,
+      handleDeleteChatSession,
+      handleUpdateAiSettings,
+    ],
+  );
+
+  const practiceContent = useMemo(
+    () => (
+      <PracticePage
+        aiSettings={snapshot.settings.ai}
+        profile={profile}
+        questions={snapshot.questions}
+        mistakes={snapshot.mistakes}
+        practiceSets={snapshot.practiceSets}
+        onSavePracticeSet={handleSavePracticeSet}
+      />
+    ),
+    [
+      snapshot.settings.ai,
+      profile,
+      snapshot.questions,
+      snapshot.mistakes,
+      snapshot.practiceSets,
+      handleSavePracticeSet,
+    ],
+  );
+
+  const settingsContent = useMemo(
+    () => (
+      <SettingsPage
+        settings={snapshot.settings}
+        snapshot={snapshot}
+        isMobileApp={isAndroid}
+        isTabActive={settingsTabActive}
+        onUpdateSettings={handleUpdateSettings}
+        onImportDemo={handleImportDemo}
+        onRestoreSnapshot={handleRestoreSnapshot}
+        onMergeSnapshot={handleMergeSnapshot}
+        onSyncMistakesToBank={handleSyncMistakesToBank}
+      />
+    ),
+    [
+      snapshot,
+      isAndroid,
+      settingsTabActive,
+      handleUpdateSettings,
+      handleImportDemo,
+      handleRestoreSnapshot,
+      handleMergeSnapshot,
+      handleSyncMistakesToBank,
+    ],
+  );
+
+  const tabEntries = useMemo(() => {
+    const all: Array<{ id: TabId; content: React.ReactNode; fullHeight?: boolean }> = [
+      { id: 'dashboard' as TabId, content: dashboardContent },
+      { id: 'papers' as TabId, content: papersContent },
+      { id: 'mistakes' as TabId, content: mistakesContent },
+      { id: 'chat' as TabId, content: chatContent, fullHeight: true },
+      { id: 'practice' as TabId, content: practiceContent },
+      { id: 'settings' as TabId, content: settingsContent },
+    ];
+    return isAndroid
+      ? all.filter(
+          (it) =>
+            it.id === 'dashboard' ||
+            it.id === 'mistakes' ||
+            it.id === 'chat' ||
+            it.id === 'settings',
+        )
+      : all;
+  }, [
+    isAndroid,
+    dashboardContent,
+    papersContent,
+    mistakesContent,
+    chatContent,
+    practiceContent,
+    settingsContent,
+  ]);
+
+  if (loading) {
+    return (
+      <div className="h-full flex items-center justify-center bg-[rgb(var(--fl-page-bg))] text-onSurface">
+        <div className="text-center space-y-2.5">
+          <img
+            src={appIconUrl}
+            alt="沪数研习"
+            className="w-12 h-12 rounded-2xl bg-white p-1.5 shadow-sm mx-auto object-contain"
+          />
+          <p className="text-sm text-onSurfaceVariant">正在加载沪数研习工作台...</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full flex bg-[rgb(var(--fl-page-bg))] text-onSurface overflow-hidden safe-pt">
+      {/* 桌面端 & 安卓横屏：FlClash prism_ui 左侧 Sidebar */}
+      {isLandscapeOrTablet && (
+        <PrismSidebar
+          items={navItems}
+          activeId={tab}
+          expanded={isDesktop && railExpanded}
+          canToggle={isDesktop}
+          footerLabel={
+            tab === 'chat' ? activeChatSelSummary.providerLabel : activeMistakeSelSummary.providerLabel
+          }
+          onToggleExpand={() => setRailExpanded((v) => !v)}
+          onSelect={setTab}
+        />
+      )}
+
+      {/* 主内容区 */}
+      <div className="flex-1 flex flex-col min-w-0 h-full">
+        {/* FlClash 极简顶栏（移动端竖屏对话页使用专属 Gemini 顶栏，隐藏外层避免双顶栏） */}
+        {!(!isLandscapeOrTablet && tab === 'chat') && (
+        <header className="no-print shrink-0 px-4 sm:px-6 pt-3 pb-2.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {!isLandscapeOrTablet && (
+              <img
+                src={appIconUrl}
+                alt="沪数研习"
+                className="w-8 h-8 rounded-[10px] bg-white p-1 border border-outlineVariant/35 shrink-0 object-contain"
+              />
+            )}
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-xl font-extrabold tracking-tight truncate leading-tight">
+                {TAB_TITLES[tab]}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {!isLandscapeOrTablet && tab !== 'mistakes' && (
+              <button
+                type="button"
+                onClick={() => setTab('mistakes')}
+                className="w-9 h-9 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 flex items-center justify-center text-primary fl-pressable"
+                title="快速拍照录错题"
+              >
+                <Camera className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setTab('settings')}
+              className="px-3 py-1.5 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 hover:bg-[rgb(var(--fl-block-bg))] text-[11px] font-semibold text-onSurfaceVariant shrink-0 fl-pressable max-w-[160px] truncate"
+            >
+              {(tab === 'chat' ? activeChatSelSummary : activeMistakeSelSummary).modelLabel}
+            </button>
+          </div>
+        </header>
+        )}
+
+        {/* 全局固定队列摘要条（替换原单一任务条；支持点开详情抽屉进行取消解析、拖拽排序） */}
+        {(queueJobs.length > 0 || globalTask.status !== 'idle') && (
+          <div className={`no-print shrink-0 px-3.5 sm:px-6 pb-2 ${!isLandscapeOrTablet && tab === 'chat' ? 'pt-2' : ''}`}>
+            <AnalysisQueueBar
+              jobs={queueJobs}
+              fallbackTask={globalTask}
+              onCancelJob={handleCancelJob}
+              onMoveJob={handleMoveJob}
+              onReorderQueued={handleReorderQueued}
+              onRetryJob={handleRetryJob}
+              onFallbackClipboardJob={(job) => setClipboardFallbackJob(job)}
+              onOpenMistake={(mistakeId) => handleNavigateMistakes({ mistakeId })}
+              onClearFinished={handleClearFinishedJobs}
+              onDismissFallbackTask={() => setGlobalTask({ status: 'idle', title: '', detail: '' })}
+              onNavigateTab={setTab}
+            />
+          </div>
+        )}
+
+        {/* 主视口：60fps GPU 过渡动画 + 空闲预热错题本 + 全板块保活 */}
+        {(() => {
+          const effectiveHideBottomNav =
+            !isLandscapeOrTablet &&
+            ((tab === 'mistakes' && mistakeSubpageHidden) ||
+              (tab === 'chat' && !chatMobileNavVisible));
+          const viewportPad =
+            !isLandscapeOrTablet && tab === 'chat' && effectiveHideBottomNav
+              ? 'safe-pb'
+              : !isLandscapeOrTablet && !effectiveHideBottomNav
+                ? floatingNav
+                  ? 'pb-28'
+                  : 'pb-20'
+                : 'pb-6';
+          return (
+            <>
+              <PrismTabViewport
+                activeTab={tab}
+                tabs={tabEntries}
+                animation={tabAnimation}
+                compactMotion={isLandscapeOrTablet}
+                prewarmIds={['mistakes']}
+                scrollPaddingClass={viewportPad}
+              />
+
+              {/* 移动端竖屏：底部胶囊或经典底栏 */}
+              {!isLandscapeOrTablet &&
+                (floatingNav ? (
+                  <PrismNavigationDock
+                    items={navItems}
+                    activeId={tab}
+                    onSelect={setTab}
+                    hidden={effectiveHideBottomNav}
+                  />
+                ) : (
+                  <PrismNavigationBar
+                    items={navItems}
+                    activeId={tab}
+                    onSelect={setTab}
+                    hidden={effectiveHideBottomNav}
+                  />
+                ))}
+            </>
+          );
+        })()}
+
+      <ClipboardBridgeSheet
+        open={Boolean(clipboardFallbackJob)}
+        packet={clipboardPacketForFallback}
+        onClose={() => setClipboardFallbackJob(null)}
+        onSubmitJsonText={async (raw) => {
+          if (!clipboardFallbackJob) return;
+          const job = clipboardFallbackJob;
+          const parsed = extractAndRepairJson<AnalyzedMistakePayload>(raw);
+          const { record } = buildMistakeRecordFromPayload({
+            payload: parsed,
+            codeLogs: [],
+            rawImageDataUrls: job.images.map((u) => u.dataUrl),
+            meta: { modelUsed: '剪贴板兜底解析' },
+          });
+          await handleAddMistake(record, job.syncToBank);
+          setQueueJobs((prev) =>
+            prev.map((x) =>
+              x.id === job.id
+                ? {
+                    ...x,
+                    status: 'completed',
+                    finishedAt: Date.now(),
+                    stemPreview: extractStemPreview(record.stemLatex, 64),
+                    progressText: '剪贴板回填并写入错题本',
+                    errorMsg: undefined,
+                    resultMistakeId: record.id,
+                    resultRecord: record,
+                  }
+                : x,
+            ),
+          );
+          setClipboardFallbackJob(null);
+        }}
+      />
+      </div>
+    </div>
+  );
+}
+
+export default App;

@@ -1,0 +1,1900 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Camera,
+  ImagePlus,
+  CheckCircle2,
+  ShieldCheck,
+  AlertTriangle,
+  Loader2,
+  Trash2,
+  Clock,
+  Edit3,
+  Save,
+  ArrowLeft,
+  Search,
+  Plus,
+  SlidersHorizontal,
+  X,
+  ChevronDown,
+  ListPlus,
+  MessageSquarePlus,
+} from 'lucide-react';
+import {
+  ERROR_CAUSES,
+  ErrorCauseType,
+  KNOWLEDGE_MODULES,
+  KNOWLEDGE_POINTS,
+  KP_MAP,
+} from '../data/shanghaiTaxonomy';
+import {
+  buildMistakeAnalyzePrompt,
+  buildMistakeOcrPrompt,
+} from '../data/shanghaiRules';
+import {
+  getMistakeImages,
+  MistakeRecord,
+} from '../db/repository';
+import { KpMasteryState } from '../engine/bktDag';
+import { FsrsRating } from '../engine/fsrs';
+import {
+  AiSettings,
+  ClipboardTaskPacket,
+  DeepSeekReasoningEffort,
+  extractAndRepairJson,
+  formatErrorMessage,
+  formatSelectionSummary,
+  getImageUploadLimits,
+  getProviderCatalog,
+  MistakeAnalyzeSelection,
+  normalizeSelection,
+  runGeminiTask,
+} from '../services/llmService';
+import {
+  AnalyzedMistakePayload,
+  buildMistakeRecordFromPayload,
+  QueuedImageInput,
+} from '../services/analysisQueue';
+import { compressImageFile } from '../services/pdfService';
+import { evaluateCodeLogsStatus } from '../services/mathVerifier';
+import type { GlobalTaskState } from '../App';
+import { MathContent } from '../components/MathContent';
+import { MathDiagram2D } from '../components/MathDiagram2D';
+import { Geometry3DCanvas } from '../components/Geometry3DCanvas';
+import { FlSelect } from '../components/FlSelect';
+import { EditableFigure, FigureDiagramEditor } from '../components/FigureDiagramEditor';
+import { ClipboardBridgeSheet } from '../components/ClipboardBridgeSheet';
+import { ZoomableImage } from '../components/ImageLightbox';
+import {
+  PrismGroupedSection,
+  PrismGroupTabs,
+  PrismListRow,
+  PrismSegmentedControl,
+  PrismSubpageView,
+} from '../components/PrismUI';
+import {
+  extractStemPreview,
+  groupMistakesByKnowledgePoint,
+  isMistakeDue,
+  MistakeStatusFilter,
+} from '../utils/mistakeGrouping';
+import { registerBackHandler } from '../utils/backNavigation';
+
+export interface MistakeNavIntent {
+  nonce: number;
+  mistakeId?: string;
+  statusFilter?: MistakeStatusFilter;
+  moduleId?: string;
+  kpId?: string;
+  fallbackKpId?: string;
+  hintText?: string;
+}
+
+interface UploadedMistakeImage {
+  id: string;
+  base64: string;
+  mimeType: string;
+  dataUrl: string;
+  approxBytes: number;
+}
+
+interface MistakesPageProps {
+  aiSettings: AiSettings;
+  mistakes: MistakeRecord[];
+  kpStates: Record<string, KpMasteryState>;
+  isSplitLayout: boolean; // 安卓横屏或桌面端自动双栏
+  isMobileApp?: boolean;  // Android 手机客户端隐藏试卷库关联文案
+  isTabActive?: boolean;  // 仅当当前位于错题本板块时激活系统返回拦截
+  navIntent?: MistakeNavIntent | null;
+  onSubpageModeChange?: (inSubpage: boolean) => void;
+  onAddMistake: (m: MistakeRecord, syncToBank?: boolean) => Promise<void>;
+  onUpdateMistake: (m: MistakeRecord) => Promise<void>;
+  onReviewFsrs: (m: MistakeRecord, rating: FsrsRating) => Promise<void>;
+  onDeleteMistake: (id: string) => Promise<void>;
+  onUpdateAiSettings?: (patch: Partial<AiSettings>) => void;
+  onEnqueueMistakeJob?: (input: {
+    selection: MistakeAnalyzeSelection;
+    userNote: string;
+    confirmedStemLatex?: string;
+    images: QueuedImageInput[];
+    enableCodeExecution: boolean;
+    syncToBank: boolean;
+  }) => void;
+  onAddMistakeToChat?: (mistake: MistakeRecord) => void;
+  onTaskUpdate: (task: GlobalTaskState) => void;
+}
+
+interface PendingOcrState {
+  stemLatex: string;
+  qType: 'fill_blank' | 'single_choice' | 'solution';
+  ocrWarnings: string[];
+  handwritingSummary: string;
+}
+
+interface OcrPromptPayload {
+  stem_latex: string;
+  q_type?: 'fill_blank' | 'single_choice' | 'solution';
+  ocr_warnings?: string[];
+  handwriting_summary?: string;
+}
+
+const Q_TYPE_BADGE: Record<MistakeRecord['qType'], string> = {
+  fill_blank: '填',
+  single_choice: '选',
+  solution: '解',
+};
+
+type MistakeViewLevel = 'kp_list' | 'kp_detail' | 'mistake_detail' | 'composer';
+
+const MistakesPageInner: React.FC<MistakesPageProps> = ({
+  aiSettings,
+  mistakes,
+  kpStates,
+  isSplitLayout,
+  isMobileApp = false,
+  isTabActive = true,
+  navIntent = null,
+  onSubpageModeChange,
+  onAddMistake,
+  onUpdateMistake,
+  onReviewFsrs,
+  onDeleteMistake,
+  onUpdateAiSettings,
+  onEnqueueMistakeJob,
+  onAddMistakeToChat,
+  onTaskUpdate,
+}) => {
+  // 多级导航：kp_list -> composer / kp_detail -> mistake_detail
+  const [activeKpId, setActiveKpId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(mistakes[0]?.id ?? null);
+  const [viewLevel, setViewLevel] = useState<MistakeViewLevel>('kp_list');
+  const [navDirection, setNavDirection] = useState<'push' | 'pop'>('push');
+
+  // 一级首页筛选与跨页跳转提示
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [moduleFilter, setModuleFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<MistakeStatusFilter>('all');
+  const [searchText, setSearchText] = useState('');
+  const [navHint, setNavHint] = useState<string>('');
+
+  // 二级录题页状态（多图上传至 API 上限 + 附加提示词 + 折叠高级选项 + 入队）
+  const [uploadImgs, setUploadImgs] = useState<UploadedMistakeImage[]>([]);
+  const [userNote, setUserNote] = useState('');
+  const [syncToBank, setSyncToBank] = useState(!isMobileApp);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [busyMsg, setBusyMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [queueToast, setQueueToast] = useState('');
+  const [pendingOcr, setPendingOcr] = useState<PendingOcrState | null>(null);
+  const [clipboardPacket, setClipboardPacket] = useState<ClipboardTaskPacket | null>(null);
+  const [reviewToast, setReviewToast] = useState('');
+  const [editingMistake, setEditingMistake] = useState<MistakeRecord | null>(null);
+
+  const mistakeSelection = useMemo(
+    () => normalizeSelection(aiSettings.lastMistakeSelection, aiSettings, true),
+    [aiSettings],
+  );
+  const providerCatalog = useMemo(() => getProviderCatalog(aiSettings, true), [aiSettings]);
+  const selSummary = useMemo(() => formatSelectionSummary(mistakeSelection), [mistakeSelection]);
+  const activeProviderEntry = useMemo(
+    () => providerCatalog.find((p) => p.id === mistakeSelection.provider) ?? providerCatalog[0],
+    [providerCatalog, mistakeSelection.provider],
+  );
+  const activeModelEntry = useMemo(
+    () =>
+      activeProviderEntry?.models.find((m) => m.id === mistakeSelection.model) ??
+      activeProviderEntry?.models[0],
+    [activeProviderEntry, mistakeSelection.model],
+  );
+  const imageLimits = useMemo(
+    () =>
+      getImageUploadLimits({
+        mode: mistakeSelection.provider,
+        lastMistakeSelection: mistakeSelection,
+      }),
+    [mistakeSelection],
+  );
+  const confirmStemBeforeSolve = Boolean(aiSettings.confirmStemBeforeSolve);
+
+  const updateMistakeSelection = (nextRaw: MistakeAnalyzeSelection) => {
+    const next = normalizeSelection(nextRaw, aiSettings, true);
+    const patch: Partial<AiSettings> = {
+      lastMistakeSelection: next,
+      mode: next.provider,
+    };
+    if (next.provider === 'api') {
+      patch.model = next.model;
+      patch.geminiThinkingLevel = next.effort === 'xhigh' ? 'xhigh' : 'high';
+    } else if (next.provider === 'deepseek') {
+      patch.deepseekModel = next.model;
+      patch.deepseekReasoningEffort = next.effort as DeepSeekReasoningEffort;
+      patch.deepseekThinking = next.effort !== 'none';
+    }
+    onUpdateAiSettings?.(patch);
+  };
+  const mistakesRef = useRef(mistakes);
+  mistakesRef.current = mistakes;
+  const kpStatesRef = useRef(kpStates);
+  kpStatesRef.current = kpStates;
+
+  // 全局系统返回手势拦截器（仅当前处于错题本 Tab 时响应）
+  const backStateRef = useRef({
+    editingMistake: false,
+    clipboardOpen: false,
+    pendingOcr: false,
+    filterOpen: false,
+    viewLevel: 'kp_list' as MistakeViewLevel,
+    activeKpId: null as string | null,
+  });
+  backStateRef.current = {
+    editingMistake: Boolean(editingMistake),
+    clipboardOpen: Boolean(clipboardPacket),
+    pendingOcr: Boolean(pendingOcr),
+    filterOpen,
+    viewLevel,
+    activeKpId,
+  };
+
+  useEffect(() => {
+    const inSubpage = Boolean(isTabActive && !isSplitLayout && viewLevel !== 'kp_list');
+    onSubpageModeChange?.(inSubpage);
+  }, [isTabActive, isSplitLayout, viewLevel, onSubpageModeChange]);
+
+  useEffect(() => {
+    if (!isTabActive) return;
+    const unregModal = registerBackHandler(100, () => {
+      const st = backStateRef.current;
+      if (st.editingMistake) {
+        setEditingMistake(null);
+        return true;
+      }
+      if (st.clipboardOpen) {
+        setClipboardPacket(null);
+        return true;
+      }
+      if (st.pendingOcr) {
+        setPendingOcr(null);
+        return true;
+      }
+      if (st.filterOpen) {
+        setFilterOpen(false);
+        return true;
+      }
+      return false;
+    });
+
+    const unregDetail = registerBackHandler(70, () => {
+      const st = backStateRef.current;
+      if (st.viewLevel === 'mistake_detail') {
+        setNavDirection('pop');
+        setViewLevel(st.activeKpId ? 'kp_detail' : 'kp_list');
+        return true;
+      }
+      return false;
+    });
+
+    const unregSub = registerBackHandler(60, () => {
+      const st = backStateRef.current;
+      if (st.viewLevel === 'composer' || st.viewLevel === 'kp_detail') {
+        setNavDirection('pop');
+        setActiveKpId(null);
+        setViewLevel('kp_list');
+        return true;
+      }
+      return false;
+    });
+
+    return () => {
+      unregModal();
+      unregDetail();
+      unregSub();
+    };
+  }, [isTabActive]);
+
+  // 响应来自「概览」板块的精准跳转指令
+  useEffect(() => {
+    if (!navIntent) return;
+    const allMistakes = mistakesRef.current;
+    const allKpStates = kpStatesRef.current;
+    const fullGrouped = groupMistakesByKnowledgePoint(allMistakes, allKpStates);
+
+    if (navIntent.mistakeId) {
+      const targetMistake = allMistakes.find((m) => m.id === navIntent.mistakeId);
+      if (targetMistake) {
+        setSearchText('');
+        setFilterOpen(false);
+        setNavHint(navIntent.hintText || '');
+        setActiveKpId(targetMistake.primaryKpId);
+        setSelectedId(targetMistake.id);
+        setNavDirection('push');
+        setViewLevel(isSplitLayout ? 'kp_detail' : 'mistake_detail');
+        return;
+      }
+    }
+
+    const nextStatus = navIntent.statusFilter ?? 'all';
+    const nextModule = navIntent.moduleId ?? 'ALL';
+    setSearchText('');
+    setFilterOpen(false);
+    setStatusFilter(nextStatus);
+    setModuleFilter(nextModule);
+    setNavHint(navIntent.hintText || '');
+
+    const findKpGroupWithMistakes = (kpId?: string) => {
+      if (!kpId) return null;
+      const g = fullGrouped.allGroupsByKpId[kpId];
+      if (g && (g.primaryMistakes.length > 0 || g.relatedMistakes.length > 0)) {
+        return g;
+      }
+      return null;
+    };
+
+    if (navIntent.kpId) {
+      const targetGroup = findKpGroupWithMistakes(navIntent.kpId);
+      if (targetGroup) {
+        const firstM = targetGroup.primaryMistakes[0] ?? targetGroup.relatedMistakes[0];
+        setActiveKpId(targetGroup.kpId);
+        if (firstM) setSelectedId(firstM.id);
+        setNavDirection('push');
+        setViewLevel('kp_detail');
+        return;
+      }
+
+      const fallbackGroup = findKpGroupWithMistakes(navIntent.fallbackKpId);
+      if (fallbackGroup) {
+        const firstM = fallbackGroup.primaryMistakes[0] ?? fallbackGroup.relatedMistakes[0];
+        const reqName = KP_MAP[navIntent.kpId]?.name || navIntent.kpId;
+        const fbName = KP_MAP[fallbackGroup.kpId]?.name || fallbackGroup.kpId;
+        setActiveKpId(fallbackGroup.kpId);
+        if (firstM) setSelectedId(firstM.id);
+        setModuleFilter('ALL');
+        setNavHint(
+          `前置考点 ${navIntent.kpId} ${reqName} 暂无直接错题，已定位到关联错因源：${fallbackGroup.kpId} ${fbName}`,
+        );
+        setNavDirection('push');
+        setViewLevel('kp_detail');
+        return;
+      }
+
+      const reqKp = KP_MAP[navIntent.kpId];
+      const modId = navIntent.moduleId || navIntent.kpId.slice(0, 3);
+      if (modId && modId !== 'ALL') {
+        setModuleFilter(modId);
+      }
+      setActiveKpId(null);
+      setNavDirection('pop');
+      setViewLevel('kp_list');
+      setNavHint(
+        reqKp
+          ? `考点 ${reqKp.id} ${reqKp.name} 暂未录入错题，可直接点击右侧「+ 录错题」补充。`
+          : '该知识点暂未录入错题。',
+      );
+      return;
+    }
+
+    if (nextModule !== 'ALL') {
+      const modGrouped = groupMistakesByKnowledgePoint(allMistakes, allKpStates, {
+        moduleId: nextModule,
+        status: nextStatus,
+      });
+      const modGroups = modGrouped.sections.flatMap((s) => s.groups);
+      if (modGroups.length === 1) {
+        const onlyGrp = modGroups[0];
+        const firstM = onlyGrp.primaryMistakes[0] ?? onlyGrp.relatedMistakes[0];
+        setActiveKpId(onlyGrp.kpId);
+        if (firstM) setSelectedId(firstM.id);
+        setNavDirection('push');
+        setViewLevel('kp_detail');
+        return;
+      }
+      if (modGroups.length === 0) {
+        const modName = KNOWLEDGE_MODULES.find((m) => m.id === nextModule)?.name ?? nextModule;
+        setNavHint(`${nextModule} ${modName} 暂无已录入错题，可直接拍照录入或查看其它模块。`);
+      }
+      setActiveKpId(null);
+      setNavDirection('pop');
+      setViewLevel('kp_list');
+      return;
+    }
+
+    // 仅带状态筛选（如「抗遗忘 -> due」或「错题档案 -> all」）
+    setActiveKpId(null);
+    setNavDirection('pop');
+    setViewLevel('kp_list');
+    if (nextStatus === 'due' && allMistakes.filter((m) => isMistakeDue(m)).length === 0) {
+      setNavHint('当前暂无待复习错题，可切换筛选为「全部」查看全部错题。');
+    }
+  }, [navIntent]);
+
+  const { sections, moduleCounts, allGroupsByKpId } = useMemo(
+    () =>
+      groupMistakesByKnowledgePoint(mistakes, kpStates, {
+        moduleId: moduleFilter,
+        status: statusFilter,
+        query: searchText,
+      }),
+    [mistakes, kpStates, moduleFilter, statusFilter, searchText],
+  );
+
+  const activeKpGroup = useMemo(() => {
+    if (!activeKpId) return null;
+    if (allGroupsByKpId[activeKpId]) return allGroupsByKpId[activeKpId];
+    const full = groupMistakesByKnowledgePoint(mistakes, kpStates);
+    return full.allGroupsByKpId[activeKpId] ?? null;
+  }, [activeKpId, allGroupsByKpId, mistakes, kpStates]);
+
+  const activeMistake = useMemo(
+    () => mistakes.find((m) => m.id === selectedId) ?? activeKpGroup?.primaryMistakes[0] ?? mistakes[0] ?? null,
+    [mistakes, selectedId, activeKpGroup],
+  );
+
+  const openComposer = () => {
+    setNavDirection('push');
+    setErrorMsg('');
+    setQueueToast('');
+    setViewLevel('composer');
+  };
+
+  const openKpSubmenu = (kpId: string) => {
+    setNavDirection('push');
+    setActiveKpId(kpId);
+    const firstInKp =
+      allGroupsByKpId[kpId]?.primaryMistakes[0] ??
+      mistakes.find((m) => m.primaryKpId === kpId);
+    if (firstInKp) {
+      setSelectedId(firstInKp.id);
+    }
+    setViewLevel('kp_detail');
+  };
+
+  const backToKpList = () => {
+    setNavDirection('pop');
+    setActiveKpId(null);
+    setViewLevel('kp_list');
+  };
+
+  const openMistakeDetail = (m: MistakeRecord) => {
+    setSelectedId(m.id);
+    if (!isSplitLayout) {
+      setNavDirection('push');
+      setViewLevel('mistake_detail');
+    }
+  };
+
+  const backToKpSubmenu = () => {
+    setNavDirection('pop');
+    setViewLevel(activeKpId ? 'kp_detail' : 'kp_list');
+  };
+
+  const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setErrorMsg('');
+    setQueueToast('');
+    setBusyMsg(
+      files.length > 1 ? `正在优化处理 ${files.length} 张错题图片...` : '正在优化错题照片清晰度...',
+    );
+
+    try {
+      const nextList = [...uploadImgs];
+      let totalBytes = nextList.reduce((sum, img) => sum + img.approxBytes, 0);
+      let skippedReason = '';
+
+      for (let i = 0; i < files.length; i++) {
+        if (nextList.length >= imageLimits.maxCount) {
+          skippedReason = `已达到当前通道单次最多 ${imageLimits.maxCount} 张图片上限（${imageLimits.label}）。`;
+          break;
+        }
+        const compressed = await compressImageFile(files[i], 1800, 0.9);
+        const approxBytes = Math.round(compressed.base64.length * 0.75);
+        if (totalBytes + approxBytes > imageLimits.maxTotalBase64Bytes) {
+          skippedReason = `累计体积已接近单次请求上限（${imageLimits.label}），其余图片已略过。`;
+          break;
+        }
+        totalBytes += approxBytes;
+        nextList.push({
+          id: `img_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+          base64: compressed.base64,
+          mimeType: compressed.mimeType,
+          dataUrl: compressed.dataUrl,
+          approxBytes,
+        });
+      }
+
+      setUploadImgs(nextList);
+      setPendingOcr(null);
+      setBusyMsg('');
+      if (skippedReason) {
+        setErrorMsg(skippedReason);
+      }
+    } catch (err) {
+      setBusyMsg('');
+      const msg = `图片读取失败: ${formatErrorMessage(err)}`;
+      setErrorMsg(msg);
+      onTaskUpdate({ status: 'error', title: '图片读取失败', detail: msg });
+    }
+  };
+
+  const finalizeClipboardMistake = async (payload: AnalyzedMistakePayload) => {
+    const rawUrls = uploadImgs.map((u) => u.dataUrl);
+    const { record, kpId, kpName, statusTags } = buildMistakeRecordFromPayload({
+      payload,
+      codeLogs: [],
+      rawImageDataUrls: rawUrls,
+      meta: { modelUsed: '剪贴板桥接' },
+    });
+
+    await onAddMistake(record, !isMobileApp && syncToBank);
+    setActiveKpId(record.primaryKpId);
+    setSelectedId(record.id);
+    setNavDirection('push');
+    setViewLevel(isSplitLayout ? 'kp_detail' : 'mistake_detail');
+    setUploadImgs([]);
+    setPendingOcr(null);
+    setUserNote('');
+
+    onTaskUpdate({
+      status: 'success',
+      title: `错题解析完成 · ${kpId} ${kpName}`,
+      detail: `${statusTags.length > 0 ? `${statusTags.join(' · ')}。` : ''}${
+        !isMobileApp && syncToBank
+          ? '已归类至对应知识点次级菜单，并同步收录至「试卷库」。'
+          : '已生成上海高考规范解析并归类至对应知识点。'
+      }`,
+      actionTab: 'mistakes',
+    });
+  };
+
+  const handleOpenClipboard = (confirmedStem?: string) => {
+    const stemToUse = confirmedStem?.trim();
+    if (uploadImgs.length === 0 && !userNote.trim() && !stemToUse) {
+      setErrorMsg('请先拍照/选择错题图片，或在「附加提示词」中粘贴题干文字。');
+      return;
+    }
+    setErrorMsg('');
+    const promptText = buildMistakeAnalyzePrompt(
+      userNote.trim() || undefined,
+      uploadImgs.length || 1,
+      {
+        enableCodeExecution: false,
+        confirmedStemLatex: stemToUse,
+      },
+    );
+    setClipboardPacket({
+      title: '错题识图诊断与规范解析',
+      promptText,
+      attachmentHint:
+        uploadImgs.length > 1
+          ? `请点「一键复制 Prompt」，在 AI 应用中一并附上这 ${uploadImgs.length} 张错题图片发送，再将返回的 JSON 粘贴回来即可。`
+          : '请点「一键复制 Prompt」，在 AI 应用中附上错题照片发送，再将返回的 JSON 粘贴回来即可自动生成图解。',
+    });
+  };
+
+  const handleOcrStep = async () => {
+    if (uploadImgs.length === 0) {
+      setErrorMsg('请先拍照或从相册选择错题图片。');
+      return;
+    }
+    setErrorMsg('');
+    setQueueToast('');
+
+    const engine: 'api' | 'deepseek' =
+      mistakeSelection.provider === 'deepseek' ? 'deepseek' : 'api';
+    const startMsg = `第 1/2 步：正在调用 ${selSummary.modelLabel} 逐字识别题干并核对细小符号...`;
+    setBusyMsg(startMsg);
+    onTaskUpdate({
+      status: 'running',
+      title: '正在识别并校对错题题干',
+      detail: startMsg,
+      startedAt: Date.now(),
+    });
+
+    try {
+      const mediaBlocks = uploadImgs.map((img) => ({
+        type: 'image',
+        data: img.base64,
+        mime_type: img.mimeType,
+      }));
+      const ocrPrompt = buildMistakeOcrPrompt(userNote.trim() || undefined, uploadImgs.length);
+      const { data } = await runGeminiTask<OcrPromptPayload>({
+        settings: aiSettings,
+        promptText: ocrPrompt,
+        mediaBlocks,
+        thinkingLevel: 'low',
+        deepseekReasoningEffort: 'low',
+        overrideModel: mistakeSelection.model,
+        useCodeExecution: engine === 'api' && aiSettings.enableCodeExecution,
+        forceEngine: engine,
+      });
+
+      setPendingOcr({
+        stemLatex: (data.stem_latex || '').trim(),
+        qType: data.q_type || 'solution',
+        ocrWarnings: Array.isArray(data.ocr_warnings) ? data.ocr_warnings.filter(Boolean) : [],
+        handwritingSummary: (data.handwriting_summary || '').trim(),
+      });
+      setBusyMsg('');
+      onTaskUpdate({ status: 'idle', title: '', detail: '' });
+    } catch (err) {
+      setBusyMsg('');
+      const msg = formatErrorMessage(err);
+      setErrorMsg(msg);
+      onTaskUpdate({
+        status: 'error',
+        title: '题干识图未能完成',
+        detail: msg,
+        onFallbackClipboard: () => handleOpenClipboard(pendingOcr?.stemLatex),
+      });
+    }
+  };
+
+  const handleEnqueueCurrent = (confirmedStem?: string) => {
+    const stemTrimmed = confirmedStem?.trim();
+    if (uploadImgs.length === 0 && !userNote.trim() && !stemTrimmed) {
+      setErrorMsg('请先拍照/选择错题图片，或在「附加提示词」中粘贴题干文字。');
+      return;
+    }
+    setErrorMsg('');
+
+    if (mistakeSelection.provider === 'clipboard') {
+      handleOpenClipboard(stemTrimmed);
+      return;
+    }
+
+    onEnqueueMistakeJob?.({
+      selection: mistakeSelection,
+      userNote: userNote.trim(),
+      confirmedStemLatex: stemTrimmed,
+      images: uploadImgs.map((u) => ({
+        base64: u.base64,
+        mimeType: u.mimeType,
+        dataUrl: u.dataUrl,
+      })),
+      enableCodeExecution: Boolean(
+        mistakeSelection.provider === 'api' && aiSettings.enableCodeExecution,
+      ),
+      syncToBank: !isMobileApp && syncToBank,
+    });
+
+    setUploadImgs([]);
+    setPendingOcr(null);
+    setUserNote('');
+    setQueueToast(
+      `已加入解析队列（${selSummary.modelLabel}${selSummary.effortLabel ? ` · ${selSummary.effortLabel}` : ''}），可继续录入下一道错题`,
+    );
+    window.setTimeout(() => setQueueToast(''), 2800);
+  };
+
+  const handleFsrsRate = async (rating: FsrsRating) => {
+    if (!activeMistake) return;
+    await onReviewFsrs(activeMistake, rating);
+    const labels: Record<FsrsRating, string> = {
+      1: '已标记重来，间隔已缩短以便明日重测',
+      2: '已标记困难，掌握度小幅巩固',
+      3: '已记录掌握，下次复习时间已拉长',
+      4: '秒杀攻克，记忆稳定性大幅提升',
+    };
+    setReviewToast(labels[rating]);
+    setTimeout(() => setReviewToast(''), 2600);
+  };
+
+  const editingFigures: EditableFigure[] = useMemo(() => {
+    if (!editingMistake) return [];
+    const imgs = getMistakeImages(editingMistake);
+    return imgs.map((dataUrl, idx) => ({
+      page: idx + 1,
+      dataUrl,
+      caption: imgs.length > 1 ? `错题原图 ${idx + 1}` : '错题原图',
+    }));
+  }, [editingMistake]);
+
+  const hasActiveFilter = moduleFilter !== 'ALL' || statusFilter !== 'all';
+
+  const moduleTabItems = useMemo(() => {
+    const items: Array<{ id: string; label: string; count?: number }> = [
+      { id: 'ALL', label: '全部模块', count: mistakes.length },
+    ];
+    for (const mod of KNOWLEDGE_MODULES) {
+      const cnt = moduleCounts[mod.id] ?? 0;
+      if (cnt > 0) {
+        items.push({ id: mod.id, label: mod.shortName, count: cnt });
+      }
+    }
+    return items;
+  }, [mistakes.length, moduleCounts]);
+
+  // 渲染单道错题详情卡片（Level 3 或桌面右侧栏）
+  const renderMistakeDetailCard = (m: MistakeRecord, showMobileBackHeader: boolean) => {
+    const codeEval = evaluateCodeLogsStatus(m.codeLogs);
+    const kpName = KP_MAP[m.primaryKpId]?.name || m.primaryKpId;
+
+    const actionButtons = (
+      <div className="flex items-center gap-1.5 shrink-0">
+        {onAddMistakeToChat && (
+          <button
+            type="button"
+            onClick={() => onAddMistakeToChat(m)}
+            className="px-2.5 py-1.5 rounded-full bg-primaryContainer text-onPrimaryContainer hover:brightness-95 text-xs font-semibold inline-flex items-center gap-1 fl-pressable"
+            title="将题干、原图与解析带入 AI 对话追问"
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5" /> 添加到对话
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setEditingMistake(structuredClone(m))}
+          className="px-2.5 py-1.5 rounded-full bg-[rgb(var(--fl-block-bg))] hover:bg-primaryContainer text-xs font-medium inline-flex items-center gap-1 fl-pressable"
+        >
+          <Edit3 className="w-3.5 h-3.5" /> 编辑
+        </button>
+        <button
+          type="button"
+          onClick={async () => {
+            await onDeleteMistake(m.id);
+            if (!isSplitLayout) {
+              backToKpSubmenu();
+            }
+          }}
+          className="p-1.5 rounded-full hover:bg-errorContainer hover:text-onErrorContainer text-onSurfaceVariant fl-pressable"
+          title="删除错题"
+        >
+          <Trash2 className="w-4 h-4" />
+        </button>
+      </div>
+    );
+
+    const statusTagsRow = (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="px-2.5 py-0.5 rounded-full bg-errorContainer text-onErrorContainer text-[11px] font-medium">
+          错因：{ERROR_CAUSES[m.errorCause]?.label}
+        </span>
+        {m.verificationStatus === 'verified' ? (
+          <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 text-[11px] inline-flex items-center gap-1">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            {codeEval.passed ? 'Python 已验算' : '端侧已验算'}
+          </span>
+        ) : m.verificationStatus === 'mismatch' ? (
+          <span className="px-2.5 py-0.5 rounded-full bg-errorContainer text-onErrorContainer text-[11px] inline-flex items-center gap-1">
+            <AlertTriangle className="w-3.5 h-3.5" /> 提示复核
+          </span>
+        ) : (
+          <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-400 text-[11px] inline-flex items-center gap-1">
+            <AlertTriangle className="w-3.5 h-3.5" /> 未程序验算
+          </span>
+        )}
+      </div>
+    );
+
+    return (
+    <div className="fl-card p-4 sm:p-5 space-y-4">
+      {showMobileBackHeader ? (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-outlineVariant/30">
+            <button
+              type="button"
+              onClick={backToKpSubmenu}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[rgb(var(--fl-block-bg))] text-xs font-semibold text-onSurface shrink-0 fl-pressable"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              返回
+            </button>
+            {actionButtons}
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <span className="px-2 py-0.5 rounded-md bg-primaryContainer text-onPrimaryContainer text-[11px] font-mono font-bold shrink-0 mt-0.5">
+                {m.primaryKpId}
+              </span>
+              <span className="text-sm font-bold text-onSurface leading-snug min-w-0">
+                {kpName}
+              </span>
+            </div>
+            {statusTagsRow}
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <span className="px-2 py-0.5 rounded-md bg-primaryContainer text-onPrimaryContainer text-[11px] font-mono font-bold shrink-0 mt-0.5">
+                {m.primaryKpId}
+              </span>
+              <span className="text-sm font-bold text-onSurface leading-snug min-w-0">
+                {kpName}
+              </span>
+            </div>
+            {actionButtons}
+          </div>
+          {statusTagsRow}
+        </div>
+      )}
+
+      {(() => {
+        const imgs = getMistakeImages(m);
+        if (imgs.length === 0) return null;
+        if (imgs.length === 1) {
+          return (
+            <ZoomableImage
+              src={imgs[0]}
+              alt="错题原图"
+              className="max-h-56 rounded-2xl border border-outlineVariant/50 bg-white block"
+            />
+          );
+        }
+        return (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {imgs.map((url, idx) => (
+              <ZoomableImage
+                key={`${m.id}_img_${idx}`}
+                src={url}
+                alt={`错题原图 ${idx + 1}`}
+                badgeText={`第${idx + 1}张`}
+                className="w-full h-36 object-cover rounded-2xl border border-outlineVariant/50 bg-white block"
+              />
+            ))}
+          </div>
+        );
+      })()}
+
+      <div className="fl-block p-3.5">
+        <div className="text-xs font-semibold text-primary mb-1">原题题干</div>
+        <MathContent text={m.stemLatex} />
+      </div>
+
+      <div className="rounded-2xl bg-tertiaryContainer/35 p-3.5 text-xs space-y-1 border border-outlineVariant/40">
+        <div className="font-bold text-onSurface">手写与错因诊断</div>
+        <MathContent text={m.handwritingDiagnosis} className="text-xs" />
+      </div>
+
+      {m.diagram?.kind === '2d' && m.diagram.spec_2d && (
+        <MathDiagram2D spec={m.diagram.spec_2d} />
+      )}
+      {m.diagram?.kind === '3d' && m.diagram.spec_3d && (
+        <Geometry3DCanvas spec={m.diagram.spec_3d} />
+      )}
+
+      <div className="rounded-2xl bg-surfaceContainerLowest p-4 border border-outlineVariant/40">
+        <MathContent text={m.shanghaiSolutionMd} />
+        {m.finalAnswer && (
+          <div className="mt-3 pt-2.5 border-t border-outlineVariant/40 flex items-center gap-2 text-sm font-bold text-primary">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>最终答案：</span>
+            <MathContent text={m.finalAnswer} className="inline font-bold" />
+          </div>
+        )}
+      </div>
+
+      {m.verificationNote && (
+        <div className="text-[11px] text-onSurfaceVariant px-1 leading-relaxed">
+          验算备注：{m.verificationNote}
+        </div>
+      )}
+
+      {m.codeLogs && m.codeLogs.length > 0 && (
+        <details className="fl-block p-3 text-xs">
+          <summary className="cursor-pointer font-semibold text-primary select-none">
+            查看云端 Python 验算过程（{m.codeLogs.length} 步）
+          </summary>
+          <div className="mt-2.5 space-y-2">
+            {m.codeLogs.map((log, idx) => (
+              <div key={idx} className="space-y-1">
+                <div className="text-[10.5px] font-semibold text-onSurfaceVariant">
+                  {log.kind === 'code' ? '执行代码' : '运行输出'}
+                </div>
+                <pre className="rounded-xl bg-surfaceContainerLowest border border-outlineVariant/40 p-2.5 text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-words">
+                  {log.content}
+                </pre>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
+      <div className="fl-block p-3.5 space-y-2">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-bold">记忆复习打卡</span>
+          <span className="text-onSurfaceVariant tabular-nums">
+            稳定度 {m.fsrs.stability} 天
+          </span>
+        </div>
+        <div className="grid grid-cols-4 gap-2">
+          {[
+            { r: 1 as FsrsRating, label: '重来', cls: 'bg-errorContainer text-onErrorContainer' },
+            { r: 2 as FsrsRating, label: '困难', cls: 'bg-amber-500/20 text-amber-400' },
+            { r: 3 as FsrsRating, label: '记得', cls: 'bg-primaryContainer text-onPrimaryContainer' },
+            { r: 4 as FsrsRating, label: '秒杀', cls: 'bg-emerald-500/20 text-emerald-400' },
+          ].map((btn) => (
+            <button
+              key={btn.r}
+              type="button"
+              onClick={() => handleFsrsRate(btn.r)}
+              className={`py-2 rounded-xl text-xs font-bold fl-pressable ${btn.cls}`}
+            >
+              {btn.label}
+            </button>
+          ))}
+        </div>
+        {reviewToast && (
+          <div className="text-xs text-primary font-medium">{reviewToast}</div>
+        )}
+      </div>
+    </div>
+    );
+  };
+
+  // 渲染紧凑型错题入口行（知识点次级菜单内）
+  const renderCompactMistakeRow = (m: MistakeRecord, isSecondaryRef = false) => {
+    const isSelected = activeMistake?.id === m.id;
+    const due = isMistakeDue(m);
+    const cause = ERROR_CAUSES[m.errorCause];
+    const has3d = m.diagram?.kind === '3d';
+    const has2d = m.diagram?.kind === '2d';
+    const hasImg = Boolean(m.rawImageDataUrl);
+
+    return (
+      <PrismListRow
+        key={`${isSecondaryRef ? 'sec_' : ''}${m.id}`}
+        active={isSplitLayout && isSelected}
+        onClick={() => openMistakeDetail(m)}
+        chevron
+        leading={
+          <span
+            className={`w-7 h-7 rounded-[9px] text-[11px] font-bold flex items-center justify-center ${
+              due
+                ? 'bg-amber-500/20 text-amber-400'
+                : m.mastered
+                  ? 'bg-emerald-500/20 text-emerald-400'
+                  : 'bg-primaryContainer text-onPrimaryContainer'
+            }`}
+          >
+            {Q_TYPE_BADGE[m.qType] || '题'}
+          </span>
+        }
+        title={extractStemPreview(m.stemLatex, 44)}
+        subtitle={
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <span>{cause?.shortLabel}</span>
+            <span className="opacity-50">·</span>
+            <span className="tabular-nums">难度{m.difficulty}</span>
+            {has3d && <span className="px-1 py-0.2 rounded bg-primary/15 text-primary text-[10px]">3D</span>}
+            {!has3d && has2d && <span className="px-1 py-0.2 rounded bg-primary/15 text-primary text-[10px]">2D</span>}
+            {!has3d && !has2d && hasImg && (
+              <span className="px-1 py-0.2 rounded bg-[rgb(var(--fl-inset-bg))] text-[10px]">原图</span>
+            )}
+          </span>
+        }
+        trailing={
+          due ? (
+            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 text-[10px] font-semibold inline-flex items-center gap-0.5 shrink-0">
+              <Clock className="w-2.5 h-2.5" /> 待复习
+            </span>
+          ) : m.mastered ? (
+            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 text-[10px] font-semibold shrink-0">
+              已掌握
+            </span>
+          ) : null
+        }
+      />
+    );
+  };
+
+  // Level 2A：独立简洁的「录入错题」二级页面，支持多图上传（至 API 上限）与「附加提示词」
+  const renderComposerSubpage = () => {
+    const totalApproxKb = Math.round(
+      uploadImgs.reduce((sum, img) => sum + img.approxBytes, 0) / 1024,
+    );
+    return (
+      <PrismSubpageView viewKey="composer" direction={navDirection} className="space-y-3.5">
+        <div className="fl-card p-3 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={backToKpList}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[rgb(var(--fl-block-bg))] text-xs font-semibold text-onSurface fl-pressable shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            返回错题本
+          </button>
+          <div className="text-xs font-bold text-onSurface">录入新错题</div>
+          <span className="px-2.5 py-1 rounded-full bg-[rgb(var(--fl-block-bg))] text-[11px] font-medium text-onSurfaceVariant shrink-0 max-w-[46%] truncate">
+            {selSummary.modelLabel}
+            {selSummary.effortLabel ? ` · ${selSummary.effortLabel}` : ''}
+          </span>
+        </div>
+
+        {/* 主操作卡：多图拍照追加 / 多选相册 + 预览网格 + 附加提示词 + 一键解析 */}
+        <div className="fl-card p-4 sm:p-5 space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <label className="py-4 px-3 rounded-2xl bg-primary text-onPrimary text-xs sm:text-sm font-bold flex flex-col items-center justify-center gap-1.5 cursor-pointer fl-pressable">
+              <Camera className="w-5 h-5" />
+              <span>{uploadImgs.length > 0 ? '继续拍照追加' : '拍照上传'}</span>
+              <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handleImageSelect} />
+            </label>
+            <label className="py-4 px-3 rounded-2xl bg-secondaryContainer text-onSecondaryContainer text-xs sm:text-sm font-bold flex flex-col items-center justify-center gap-1.5 cursor-pointer fl-pressable">
+              <ImagePlus className="w-5 h-5" />
+              <span>相册多选图</span>
+              <input type="file" accept="image/*" multiple className="hidden" onChange={handleImageSelect} />
+            </label>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-[11px] text-onSurfaceVariant px-0.5">
+            <span>{imageLimits.label}</span>
+            {uploadImgs.length > 0 && (
+              <span className="tabular-nums font-medium text-onSurface">
+                已添 {uploadImgs.length} 张 · 约 {totalApproxKb} KB
+              </span>
+            )}
+          </div>
+
+          {uploadImgs.length > 0 && (
+            <div className="fl-block p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">已选错题图片（点图可放大，点右上角移除）</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUploadImgs([]);
+                    setPendingOcr(null);
+                  }}
+                  className="text-[11px] text-error font-medium"
+                >
+                  清空全部
+                </button>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                {uploadImgs.map((img, idx) => (
+                  <div
+                    key={img.id}
+                    className="relative rounded-xl bg-white border border-outlineVariant/40 overflow-hidden aspect-square"
+                  >
+                    <ZoomableImage
+                      src={img.dataUrl}
+                      alt={`待分析错题第 ${idx + 1} 张`}
+                      badgeText=""
+                      wrapperClassName="w-full h-full block"
+                      className="w-full h-full object-cover block"
+                    />
+                    <span className="absolute left-1.5 top-1.5 px-1.5 py-0.5 rounded-full bg-black/65 text-white text-[10px] font-bold pointer-events-none">
+                      {idx + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setUploadImgs((prev) => prev.filter((item) => item.id !== img.id));
+                        setPendingOcr(null);
+                      }}
+                      className="absolute right-1.5 top-1.5 w-6 h-6 rounded-full bg-black/65 hover:bg-error text-white flex items-center justify-center"
+                      title="移除此图"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 附加提示词 */}
+          <div className="fl-block p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-semibold text-onSurface">附加提示词</label>
+              <span className="text-[11px] text-onSurfaceVariant">可选 · 补充卡壳点或直接贴题</span>
+            </div>
+            <textarea
+              rows={3}
+              value={userNote}
+              onChange={(e) => setUserNote(e.target.value)}
+              placeholder="例如：已知函数 f(x)=... 或补充“重点看第二步绝对值讨论是否漏解”"
+              className="w-full rounded-xl bg-surfaceContainerLowest px-3 py-2 text-xs border border-outlineVariant/50 focus:outline-none focus:border-primary"
+            />
+            <div className="text-[11px] text-onSurfaceVariant">
+              支持多图连拍、纯文字贴题与连续入队批量录入
+            </div>
+          </div>
+
+          {queueToast && (
+            <div className="rounded-2xl bg-emerald-500/15 border border-emerald-500/40 px-3.5 py-2.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{queueToast}</span>
+            </div>
+          )}
+
+          {/* 两步式核对模式第 1 步完成后的题干确认卡片 */}
+          {pendingOcr ? (
+            <div className="fl-block p-3.5 space-y-3 border border-primary/45">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-primary">
+                  第 1 步完成 · 请对照原图核对题干符号
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-primaryContainer text-onPrimaryContainer text-[10.5px] font-semibold">
+                  {pendingOcr.qType === 'fill_blank'
+                    ? '填空题'
+                    : pendingOcr.qType === 'single_choice'
+                      ? '选择题'
+                      : '解答题'}
+                </span>
+              </div>
+
+              <div className="rounded-xl bg-surfaceContainerLowest p-3 border border-outlineVariant/40">
+                <div className="text-[10.5px] text-onSurfaceVariant mb-1">公式实时预览</div>
+                <MathContent text={pendingOcr.stemLatex} className="text-xs" />
+              </div>
+
+              {pendingOcr.ocrWarnings.length > 0 && (
+                <div className="rounded-xl bg-amber-500/15 border border-amber-500/40 p-2.5 text-[11px] text-amber-300 space-y-1">
+                  <div className="font-semibold">AI 标注疑似模糊处（请重点核对原图）：</div>
+                  <ul className="list-disc pl-4 space-y-0.5">
+                    {pendingOcr.ocrWarnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {pendingOcr.handwritingSummary && (
+                <div className="text-[11px] text-onSurfaceVariant">
+                  手写识别：{pendingOcr.handwritingSummary}
+                </div>
+              )}
+
+              <div>
+                <label className="text-[11px] font-medium text-onSurfaceVariant block mb-1">
+                  如需修正绝对值、上下标或负号，可直接在此微调（自动同步上方预览）：
+                </label>
+                <textarea
+                  rows={4}
+                  value={pendingOcr.stemLatex}
+                  onChange={(e) =>
+                    setPendingOcr((prev) =>
+                      prev ? { ...prev, stemLatex: e.target.value } : null,
+                    )
+                  }
+                  className="w-full rounded-xl bg-surfaceContainerLowest px-3 py-2 text-xs font-mono border border-outlineVariant/50 focus:outline-none focus:border-primary"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={Boolean(busyMsg) || !pendingOcr.stemLatex.trim()}
+                  onClick={() => handleEnqueueCurrent(pendingOcr.stemLatex)}
+                  className="flex-1 min-w-[180px] py-2.5 px-4 rounded-full bg-primary text-onPrimary text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 fl-pressable"
+                >
+                  {busyMsg ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" />
+                  )}
+                  <span>{busyMsg ? '正在识图...' : '确认题干无误 · 加入解析队列'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyMsg)}
+                  onClick={() => void handleOcrStep()}
+                  className="px-3.5 py-2.5 rounded-full bg-secondaryContainer text-onSecondaryContainer text-xs font-semibold disabled:opacity-50 fl-pressable"
+                >
+                  重新识图
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyMsg)}
+                  onClick={() => setPendingOcr(null)}
+                  className="px-3 py-2.5 rounded-full bg-[rgb(var(--fl-card-bg))] text-onSurfaceVariant text-xs font-medium disabled:opacity-50"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={Boolean(busyMsg)}
+              onClick={() => {
+                if (
+                  confirmStemBeforeSolve &&
+                  uploadImgs.length > 0 &&
+                  mistakeSelection.provider !== 'clipboard' &&
+                  mistakeSelection.provider !== 'antigravity'
+                ) {
+                  void handleOcrStep();
+                } else {
+                  handleEnqueueCurrent();
+                }
+              }}
+              className="w-full py-3 rounded-full bg-primary text-onPrimary text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50 fl-pressable"
+            >
+              {busyMsg ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <ListPlus className="w-4 h-4" />
+              )}
+              <span>
+                {busyMsg
+                  ? '正在识图校对...'
+                  : mistakeSelection.provider === 'clipboard'
+                    ? '剪贴板桥接生成解析'
+                    : confirmStemBeforeSolve &&
+                        uploadImgs.length > 0 &&
+                        mistakeSelection.provider !== 'antigravity'
+                      ? '第 1 步：识别并核对题干'
+                      : '生成上海规范解析 · 加入队列'}
+              </span>
+            </button>
+          )}
+
+          {/* 生成按钮正下方：折叠式「高级选项」二级菜单（解析模式 / 模型 / 思考强度 / 验算选项） */}
+          <div className="fl-block overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setAdvancedOpen((v) => !v)}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-semibold text-onSurface hover:bg-surface/40 transition"
+            >
+              <span className="inline-flex items-center gap-1.5 shrink-0">
+                <SlidersHorizontal className="w-3.5 h-3.5 text-primary" />
+                高级选项
+              </span>
+              <span className="inline-flex items-center gap-1.5 min-w-0 text-[11px] font-medium text-onSurfaceVariant">
+                <span className="truncate">{selSummary.fullText}</span>
+                <ChevronDown
+                  className={`w-4 h-4 shrink-0 transition-transform duration-200 ${
+                    advancedOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </span>
+            </button>
+
+            <div
+              className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
+                advancedOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+              }`}
+            >
+              <div className="overflow-hidden">
+                <div className="px-3.5 pb-3.5 pt-2.5 space-y-3.5 border-t border-outlineVariant/35">
+                  {/* 1. 解析模式（提供方） */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-onSurfaceVariant">解析模式</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {providerCatalog.map((p) => {
+                        const active = p.id === mistakeSelection.provider;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              const preferredModelId =
+                                p.id === 'api'
+                                  ? aiSettings.model
+                                  : p.id === 'deepseek'
+                                    ? aiSettings.deepseekModel || 'deepseek-flash'
+                                    : p.models[0]?.id || 'gemini-4-hydrogen';
+                              const mEntry =
+                                p.models.find((m) => m.id === preferredModelId) ?? p.models[0];
+                              const prefEffort =
+                                mEntry?.efforts.find((e) => e.id === 'high')?.id ??
+                                mEntry?.efforts[0]?.id ??
+                                'default';
+                              updateMistakeSelection({
+                                provider: p.id,
+                                model: mEntry?.id || preferredModelId,
+                                effort: prefEffort,
+                              });
+                            }}
+                            className={`px-2.5 py-1.5 rounded-xl text-[11.5px] font-semibold transition border ${
+                              active
+                                ? 'bg-primary text-onPrimary border-primary'
+                                : 'bg-surfaceContainerLowest text-onSurface border-outlineVariant/50 hover:border-primary/50'
+                            }`}
+                          >
+                            {p.label}
+                            {!p.configured && (
+                              <span className="ml-1 opacity-65 text-[10px]">(未配)</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 2. 推理模型 */}
+                  {activeProviderEntry && activeProviderEntry.id !== 'clipboard' && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-onSurfaceVariant">
+                        选择模型（{activeProviderEntry.label}）
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {activeProviderEntry.models.map((m) => {
+                          const active = m.id === mistakeSelection.model;
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => {
+                                const keepEffort = m.efforts.find(
+                                  (e) => e.id === mistakeSelection.effort,
+                                )?.id;
+                                const fallbackEffort =
+                                  m.efforts.find((e) => e.id === 'high')?.id ??
+                                  m.efforts[0]?.id ??
+                                  'default';
+                                updateMistakeSelection({
+                                  provider: mistakeSelection.provider,
+                                  model: m.id,
+                                  effort: keepEffort || fallbackEffort,
+                                });
+                              }}
+                              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium transition border text-left ${
+                                active
+                                  ? 'bg-primaryContainer text-onPrimaryContainer border-primary font-bold'
+                                  : 'bg-surfaceContainerLowest text-onSurface border-outlineVariant/50 hover:border-primary/40'
+                              }`}
+                            >
+                              <div>{m.label}</div>
+                              {m.hint && (
+                                <div className="text-[10px] opacity-75">{m.hint}</div>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 3. 思考强度 */}
+                  {activeModelEntry && activeModelEntry.efforts.length > 1 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-onSurfaceVariant">思考强度</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {activeModelEntry.efforts.map((ef) => {
+                          const active = ef.id === mistakeSelection.effort;
+                          return (
+                            <button
+                              key={ef.id}
+                              type="button"
+                              onClick={() =>
+                                updateMistakeSelection({
+                                  provider: mistakeSelection.provider,
+                                  model: activeModelEntry.id,
+                                  effort: ef.id,
+                                })
+                              }
+                              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold transition border ${
+                                active
+                                  ? 'bg-primary text-onPrimary border-primary'
+                                  : 'bg-surfaceContainerLowest text-onSurface border-outlineVariant/50 hover:border-primary/40'
+                              }`}
+                            >
+                              {ef.shortLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {activeModelEntry.efforts.find((e) => e.id === mistakeSelection.effort)?.hint && (
+                        <div className="text-[10.5px] text-onSurfaceVariant">
+                          {activeModelEntry.efforts.find((e) => e.id === mistakeSelection.effort)?.hint}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 4. 附加开关与说明 */}
+                  <div className="space-y-2 pt-2 border-t border-outlineVariant/30">
+                    {mistakeSelection.provider === 'api' && (
+                      <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
+                        <div>
+                          <div className="font-semibold text-onSurface">开启云端 Python 代码验算</div>
+                          <div className="text-[10.5px] text-onSurfaceVariant">
+                            自动在云端沙盒核验方程与数值结果
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(aiSettings.enableCodeExecution)}
+                          onChange={(e) =>
+                            onUpdateAiSettings?.({ enableCodeExecution: e.target.checked })
+                          }
+                          className="accent-primary w-4 h-4 rounded shrink-0"
+                        />
+                      </label>
+                    )}
+
+                    {(mistakeSelection.provider === 'api' ||
+                      mistakeSelection.provider === 'deepseek') && (
+                      <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
+                        <div>
+                          <div className="font-semibold text-onSurface">先核对题干再解析</div>
+                          <div className="text-[10.5px] text-onSurfaceVariant">
+                            先识图预览，微调绝对值/上下标后再加入队列
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={confirmStemBeforeSolve}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            onUpdateAiSettings?.({ confirmStemBeforeSolve: checked });
+                            if (!checked) setPendingOcr(null);
+                          }}
+                          className="accent-primary w-4 h-4 rounded shrink-0"
+                        />
+                      </label>
+                    )}
+
+                    {mistakeSelection.provider === 'antigravity' && (
+                      <div className="rounded-xl bg-primaryContainer/35 px-3 py-2 text-[11px] text-onSurfaceVariant leading-relaxed">
+                        Antigravity 模式经电脑端局域网消息队列顺序解析，完成后自动将规范解析与数据库同步到双端。
+                      </div>
+                    )}
+
+                    {!isMobileApp && (
+                      <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
+                        <div>
+                          <div className="font-semibold text-onSurface">同步收录至试卷题库</div>
+                          <div className="text-[10.5px] text-onSurfaceVariant">
+                            同时加入自主整理错题本试卷供后续组卷使用
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={syncToBank}
+                          onChange={(e) => setSyncToBank(e.target.checked)}
+                          className="accent-primary w-4 h-4 rounded shrink-0"
+                        />
+                      </label>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {busyMsg && (
+            <div className="rounded-2xl bg-primaryContainer text-onPrimaryContainer p-3 text-xs flex items-center gap-2 border border-primary/50">
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              <span>{busyMsg}</span>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="rounded-2xl bg-errorContainer text-onErrorContainer p-3 text-xs space-y-2 border border-error/50">
+              <div className="leading-relaxed break-words">{errorMsg}</div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleOpenClipboard(pendingOcr?.stemLatex)}
+                  className="px-3 py-1.5 rounded-full bg-surface text-onSurface font-semibold"
+                >
+                  转入剪贴板桥接解析
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </PrismSubpageView>
+    );
+  };
+
+  // Level 1：极其简洁的知识点分类首页
+  const renderKnowledgePointIndex = () => (
+    <PrismSubpageView viewKey="kp_list" direction={navDirection} className="space-y-3">
+      {/* 精简顶部栏：搜索 + 筛选折叠 + 录错题 */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1 min-w-0">
+          <Search className="w-4 h-4 text-onSurfaceVariant absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            placeholder="搜考点或关键词..."
+            className="w-full rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 pl-9 pr-3.5 py-2 text-xs focus:outline-none focus:border-primary"
+          />
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setFilterOpen((v) => !v)}
+          className={`relative px-3 py-2 rounded-full border text-xs font-semibold inline-flex items-center gap-1 shrink-0 fl-pressable ${
+            filterOpen || hasActiveFilter
+              ? 'bg-primaryContainer text-onPrimaryContainer border-primary/50'
+              : 'bg-[rgb(var(--fl-card-bg))] text-onSurfaceVariant border-outlineVariant/40'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          <span>筛选</span>
+          {hasActiveFilter && <span className="w-1.5 h-1.5 rounded-full bg-primary" />}
+        </button>
+
+        <button
+          type="button"
+          onClick={openComposer}
+          className="px-3.5 py-2 rounded-full bg-primary text-onPrimary text-xs font-bold inline-flex items-center gap-1 shrink-0 fl-pressable shadow-sm"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>录错题</span>
+        </button>
+      </div>
+
+      {/* 高级筛选折叠面板（点击「筛选」按钮才展开） */}
+      {filterOpen && (
+        <div className="fl-card p-3.5 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-onSurface">筛选条件</span>
+            {hasActiveFilter && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('all');
+                  setModuleFilter('ALL');
+                }}
+                className="text-[11px] text-primary font-semibold"
+              >
+                重置全部
+              </button>
+            )}
+          </div>
+          <PrismSegmentedControl<MistakeStatusFilter>
+            compact
+            value={statusFilter}
+            onChange={setStatusFilter}
+            segments={[
+              { value: 'all', label: '全部' },
+              { value: 'due', label: '待复习' },
+              { value: 'mastered', label: '已掌握' },
+            ]}
+          />
+          {moduleTabItems.length > 1 && (
+            <PrismGroupTabs
+              items={moduleTabItems}
+              activeId={moduleFilter}
+              onSelect={setModuleFilter}
+            />
+          )}
+        </div>
+      )}
+
+      {/* 折叠时若存在生效筛选，显示精简提示条 */}
+      {!filterOpen && hasActiveFilter && (
+        <div className="flex items-center justify-between px-3 py-1.5 rounded-full bg-primaryContainer/50 text-xs">
+          <span className="text-onPrimaryContainer truncate">
+            当前筛选：
+            {statusFilter === 'due' ? '待复习' : statusFilter === 'mastered' ? '已掌握' : '全部状态'}
+            {moduleFilter !== 'ALL' ? ` · ${KNOWLEDGE_MODULES.find((m) => m.id === moduleFilter)?.shortName}` : ''}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter('all');
+              setModuleFilter('ALL');
+              setNavHint('');
+            }}
+            className="text-primary font-semibold shrink-0 ml-2"
+          >
+            清除
+          </button>
+        </div>
+      )}
+
+      {navHint && (
+        <div className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-primaryContainer/45 text-xs text-onSurface border border-primary/30">
+          <span className="leading-relaxed">{navHint}</span>
+          <button
+            type="button"
+            onClick={() => setNavHint('')}
+            className="p-1 rounded-lg hover:bg-surface/40 shrink-0"
+            title="关闭提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* 按 14 大模块分组展示二级知识点入口行 */}
+      {mistakes.length === 0 ? (
+        <div className="fl-card p-8 text-center space-y-3">
+          <div className="text-sm text-onSurfaceVariant">
+            还没有录入错题。点击右上角「+ 录错题」拍照分析，或在设置中导入样例题库。
+          </div>
+        </div>
+      ) : sections.length === 0 ? (
+        <div className="fl-card p-6 text-center text-xs text-onSurfaceVariant">
+          当前筛选条件下暂无匹配错题，可点「筛选」调整或清除关键词。
+        </div>
+      ) : (
+        <div className="space-y-3.5">
+          {sections.map((sec) => (
+            <PrismGroupedSection
+              key={sec.moduleId}
+              title={`${sec.moduleId} ${sec.moduleName}`}
+              trailing={
+                <span className="text-[11px] text-onSurfaceVariant tabular-nums">
+                  {sec.totalMistakes} 题{sec.dueMistakes > 0 ? ` · ${sec.dueMistakes} 待复习` : ''}
+                </span>
+              }
+            >
+              {sec.groups.map((grp) => {
+                const statusDot =
+                  grp.dueCount > 0
+                    ? 'bg-amber-400'
+                    : grp.masteryPct < 50
+                      ? 'bg-error'
+                      : 'bg-emerald-400';
+                return (
+                  <PrismListRow
+                    key={grp.kpId}
+                    onClick={() => openKpSubmenu(grp.kpId)}
+                    chevron
+                    leading={
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2 h-2 rounded-full ${statusDot}`} />
+                        <span className="px-2 py-1 rounded-[10px] bg-[rgb(var(--fl-block-bg))] text-[11px] font-mono font-bold text-primary">
+                          {grp.kpId}
+                        </span>
+                      </div>
+                    }
+                    title={grp.kpName}
+                    subtitle={
+                      <span className="tabular-nums">
+                        掌握度 {grp.masteryPct}%
+                        {grp.dueCount > 0
+                          ? ` · ${grp.dueCount} 道待复习`
+                          : grp.masteredCount === grp.totalCount
+                            ? ' · 已全部巩固'
+                            : ''}
+                      </span>
+                    }
+                    trailing={
+                      <span className="px-2.5 py-0.5 rounded-full bg-[rgb(var(--fl-block-bg))] text-[11px] font-bold tabular-nums text-onSurface">
+                        {grp.totalCount} 题
+                      </span>
+                    }
+                  />
+                );
+              })}
+            </PrismGroupedSection>
+          ))}
+        </div>
+      )}
+    </PrismSubpageView>
+  );
+
+  // Level 2B：知识点次级菜单（展示该知识点下的紧凑型错题入口标签）
+  const renderKpSubmenu = () => {
+    if (!activeKpGroup) {
+      return renderKnowledgePointIndex();
+    }
+    return (
+      <PrismSubpageView
+        viewKey={`kp_detail_${activeKpGroup.kpId}`}
+        direction={navDirection}
+        className="space-y-3"
+      >
+        <div className="fl-card p-3 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={backToKpList}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[rgb(var(--fl-block-bg))] text-xs font-semibold text-onSurface fl-pressable shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            知识点分类
+          </button>
+          <div className="min-w-0 text-right">
+            <div className="text-xs font-bold truncate">
+              {activeKpGroup.kpId} {activeKpGroup.kpName}
+            </div>
+            <div className="text-[10.5px] text-onSurfaceVariant tabular-nums">
+              掌握度 {activeKpGroup.masteryPct}% · 共 {activeKpGroup.totalCount} 道错题
+            </div>
+          </div>
+        </div>
+
+        {navHint && (
+          <div className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-primaryContainer/45 text-xs text-onSurface border border-primary/30">
+            <span className="leading-relaxed">{navHint}</span>
+            <button
+              type="button"
+              onClick={() => setNavHint('')}
+              className="p-1 rounded-lg hover:bg-surface/40 shrink-0"
+              title="关闭提示"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <PrismGroupedSection title={`错题列表 · ${activeKpGroup.primaryMistakes.length} 题`}>
+          {activeKpGroup.primaryMistakes.map((m) => renderCompactMistakeRow(m, false))}
+        </PrismGroupedSection>
+
+        {activeKpGroup.relatedMistakes.length > 0 && (
+          <PrismGroupedSection
+            title={`关联综合题 · ${activeKpGroup.relatedMistakes.length} 题`}
+          >
+            {activeKpGroup.relatedMistakes.map((m) => renderCompactMistakeRow(m, true))}
+          </PrismGroupedSection>
+        )}
+      </PrismSubpageView>
+    );
+  };
+
+  return (
+    <div className="space-y-3.5">
+      {isSplitLayout ? (
+        <div className="grid grid-cols-12 gap-4 items-start">
+          <div className="col-span-5 max-h-[78vh] overflow-y-auto pr-1">
+            {viewLevel === 'composer'
+              ? renderComposerSubpage()
+              : viewLevel === 'kp_detail' && activeKpGroup
+                ? renderKpSubmenu()
+                : renderKnowledgePointIndex()}
+          </div>
+
+          <div className="col-span-7 max-h-[78vh] overflow-y-auto pr-1">
+            {activeMistake ? (
+              <PrismSubpageView viewKey={`detail_${activeMistake.id}`} direction="push">
+                {renderMistakeDetailCard(activeMistake, false)}
+              </PrismSubpageView>
+            ) : (
+              <div className="fl-card p-8 text-center text-xs text-onSurfaceVariant">
+                点击左侧知识点查看错题解析，或点「+ 录错题」新增错题。
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div>
+          {viewLevel === 'kp_list' && renderKnowledgePointIndex()}
+          {viewLevel === 'composer' && renderComposerSubpage()}
+          {viewLevel === 'kp_detail' && renderKpSubmenu()}
+          {viewLevel === 'mistake_detail' && activeMistake && (
+            <PrismSubpageView
+              viewKey={`mobile_detail_${activeMistake.id}`}
+              direction={navDirection}
+            >
+              {renderMistakeDetailCard(activeMistake, true)}
+            </PrismSubpageView>
+          )}
+        </div>
+      )}
+
+      {/* 错题编辑与配图/矢量渲染弹窗（Portal 挂载至 body 顶层，彻底防底栏遮挡） */}
+      {editingMistake &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/65 p-3 sm:p-5">
+            <div className="w-full max-w-4xl rounded-[28px] bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/60 p-5 space-y-4 max-h-[92vh] overflow-y-auto shadow-2xl">
+            <h3 className="text-base font-bold">编辑错题与图解</h3>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs text-onSurfaceVariant">考察知识点</label>
+                <div className="mt-1">
+                  <FlSelect
+                    searchable
+                    value={editingMistake.primaryKpId}
+                    onChange={(val) => setEditingMistake({ ...editingMistake, primaryKpId: val })}
+                    options={KNOWLEDGE_POINTS.map((kp) => ({
+                      value: kp.id,
+                      label: `${kp.id} ${kp.name}`,
+                    }))}
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="text-xs text-onSurfaceVariant">错因归类</label>
+                <div className="mt-1">
+                  <FlSelect
+                    value={editingMistake.errorCause}
+                    onChange={(val) =>
+                      setEditingMistake({ ...editingMistake, errorCause: val as ErrorCauseType })
+                    }
+                    options={(Object.keys(ERROR_CAUSES) as ErrorCauseType[]).map((c) => ({
+                      value: c,
+                      label: ERROR_CAUSES[c].label,
+                    }))}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs text-onSurfaceVariant">题干内容</label>
+              <textarea
+                rows={3}
+                value={editingMistake.stemLatex}
+                onChange={(e) => setEditingMistake({ ...editingMistake, stemLatex: e.target.value })}
+                className="mt-1 w-full rounded-2xl bg-surfaceContainerLowest p-3 text-xs font-mono border border-outlineVariant/60"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-primary block mb-1.5">
+                配图与矢量图解编辑
+              </label>
+              <FigureDiagramEditor
+                stemLatex={editingMistake.stemLatex}
+                aiSettings={aiSettings}
+                figures={editingFigures}
+                diagram={editingMistake.diagram}
+                onChangeFigures={(next) => {
+                  const urls = next.map((f) => f.dataUrl).filter(Boolean) as string[];
+                  setEditingMistake({
+                    ...editingMistake,
+                    rawImageDataUrl: urls[0],
+                    rawImageDataUrls: urls.length > 0 ? urls : undefined,
+                  });
+                }}
+                onChangeDiagram={(next) => setEditingMistake({ ...editingMistake, diagram: next })}
+              />
+            </div>
+
+            <div>
+              <label className="text-xs text-onSurfaceVariant">规范解析</label>
+              <textarea
+                rows={4}
+                value={editingMistake.shanghaiSolutionMd}
+                onChange={(e) =>
+                  setEditingMistake({ ...editingMistake, shanghaiSolutionMd: e.target.value })
+                }
+                className="mt-1 w-full rounded-2xl bg-surfaceContainerLowest p-3 text-xs font-mono border border-outlineVariant/60"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingMistake(null)}
+                className="px-4 py-2 rounded-full bg-[rgb(var(--fl-block-bg))] text-sm"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await onUpdateMistake(editingMistake);
+                  setEditingMistake(null);
+                }}
+                className="px-5 py-2 rounded-full bg-primary text-onPrimary text-sm font-semibold inline-flex items-center gap-1.5 fl-pressable"
+              >
+                <Save className="w-4 h-4" /> 保存错题
+              </button>
+            </div>
+          </div>
+        </div>,
+          document.body,
+        )}
+
+      <ClipboardBridgeSheet
+        open={Boolean(clipboardPacket)}
+        packet={clipboardPacket}
+        onClose={() => setClipboardPacket(null)}
+        onSubmitJsonText={async (raw) => {
+          const parsed = extractAndRepairJson<AnalyzedMistakePayload>(raw);
+          await finalizeClipboardMistake(parsed);
+        }}
+      />
+    </div>
+  );
+};
+
+export const MistakesPage = React.memo(MistakesPageInner);

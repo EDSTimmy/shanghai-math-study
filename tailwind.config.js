@@ -1,0 +1,40 @@
+/** @type {import('tailwindcss').Config} */
+export default {
+  content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        primary: 'rgb(var(--md-primary) / <alpha-value>)',
+        onPrimary: 'rgb(var(--md-on-primary) / <alpha-value>)',
+        primaryContainer: 'rgb(var(--md-primary-container) / <alpha-value>)',
+        onPrimaryContainer: 'rgb(var(--md-on-primary-container) / <alpha-value>)',
+        secondary: 'rgb(var(--md-secondary) / <alpha-value>)',
+        secondaryContainer: 'rgb(var(--md-secondary-container) / <alpha-value>)',
+        onSecondaryContainer: 'rgb(var(--md-on-secondary-container) / <alpha-value>)',
+        tertiary: 'rgb(var(--md-tertiary) / <alpha-value>)',
+        tertiaryContainer: 'rgb(var(--md-tertiary-container) / <alpha-value>)',
+        surface: 'rgb(var(--md-surface) / <alpha-value>)',
+        surfaceDim: 'rgb(var(--md-surface-dim) / <alpha-value>)',
+        surfaceContainerLowest: 'rgb(var(--md-surface-container-lowest) / <alpha-value>)',
+        surfaceContainerLow: 'rgb(var(--md-surface-container-low) / <alpha-value>)',
+        surfaceContainer: 'rgb(var(--md-surface-container) / <alpha-value>)',
+        surfaceContainerHigh: 'rgb(var(--md-surface-container-high) / <alpha-value>)',
+        surfaceContainerHighest: 'rgb(var(--md-surface-container-highest) / <alpha-value>)',
+        onSurface: 'rgb(var(--md-on-surface) / <alpha-value>)',
+        onSurfaceVariant: 'rgb(var(--md-on-surface-variant) / <alpha-value>)',
+        outline: 'rgb(var(--md-outline) / <alpha-value>)',
+        outlineVariant: 'rgb(var(--md-outline-variant) / <alpha-value>)',
+        error: 'rgb(var(--md-error) / <alpha-value>)',
+        errorContainer: 'rgb(var(--md-error-container) / <alpha-value>)',
+        onErrorContainer: 'rgb(var(--md-on-error-container) / <alpha-value>)',
+      },
+      borderRadius: {
+        '2xl': '1rem',
+        '3xl': '1.5rem',
+        '4xl': '1.75rem',
+      },
+    },
+  },
+  plugins: [],
+};
