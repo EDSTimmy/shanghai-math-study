@@ -24,13 +24,16 @@ fn configure_linux_gpu_acceleration() {
     };
 
     // WebKitGTK 2.52 在 NVIDIA + Wayland 原生协议下会静默回退 CPU 渲染或触发 Error 71；
-    // 自动切至 XWayland (GDK_BACKEND=x11) + DMA-BUF + 4 线程 Skia GPU，实测可稳定拉起
-    // ThreadedCompositor 与 4x SkiaGPUWorker 直接跑在 NVIDIA 独显上。
+    // 自动切至 XWayland (GDK_BACKEND=x11) + DMA-BUF 渲染器 + 4 线程 Skia GPU 绘制。
+    // NVIDIA 专有驱动的 GBM 无法分配 WebKit 所需的 DMA-BUF 缓冲（"Failed to create GBM
+    // buffer: Invalid argument" → 整窗白屏），因此改用 SHM 传输合成结果：页面绘制与合成
+    // 仍由 ThreadedCompositor + SkiaGPUWorker 跑在独显上，仅最终帧经共享内存交给 GTK。
     if has_nvidia {
         if env::var_os("WAYLAND_DISPLAY").is_some() && env::var_os("DISPLAY").is_some() {
             set_default("GDK_BACKEND", "x11");
         }
         set_default("WEBKIT_FORCE_DMABUF_RENDERER", "1");
+        set_default("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
     }
 
     set_default("WEBKIT_FORCE_COMPOSITING_MODE", "1");
