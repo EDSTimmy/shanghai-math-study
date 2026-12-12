@@ -189,6 +189,8 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
   const [clipboardPacket, setClipboardPacket] = useState<ClipboardTaskPacket | null>(null);
   const [reviewToast, setReviewToast] = useState('');
   const [editingMistake, setEditingMistake] = useState<MistakeRecord | null>(null);
+  const [pendingDeleteMistake, setPendingDeleteMistake] = useState<MistakeRecord | null>(null);
+  const [deletingMistakeBusy, setDeletingMistakeBusy] = useState(false);
 
   const mistakeSelection = useMemo(
     () => normalizeSelection(aiSettings.lastMistakeSelection, aiSettings, true),
@@ -239,6 +241,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
 
   // 全局系统返回手势拦截器（仅当前处于错题本 Tab 时响应）
   const backStateRef = useRef({
+    pendingDelete: false,
     editingMistake: false,
     clipboardOpen: false,
     pendingOcr: false,
@@ -247,6 +250,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
     activeKpId: null as string | null,
   });
   backStateRef.current = {
+    pendingDelete: Boolean(pendingDeleteMistake),
     editingMistake: Boolean(editingMistake),
     clipboardOpen: Boolean(clipboardPacket),
     pendingOcr: Boolean(pendingOcr),
@@ -261,9 +265,24 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
   }, [isTabActive, isSplitLayout, viewLevel, onSubpageModeChange]);
 
   useEffect(() => {
+    if (!pendingDeleteMistake) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingMistakeBusy) {
+        setPendingDeleteMistake(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingDeleteMistake, deletingMistakeBusy]);
+
+  useEffect(() => {
     if (!isTabActive) return;
     const unregModal = registerBackHandler(100, () => {
       const st = backStateRef.current;
+      if (st.pendingDelete) {
+        setPendingDeleteMistake(null);
+        return true;
+      }
       if (st.editingMistake) {
         setEditingMistake(null);
         return true;
@@ -751,12 +770,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
         </button>
         <button
           type="button"
-          onClick={async () => {
-            await onDeleteMistake(m.id);
-            if (!isSplitLayout) {
-              backToKpSubmenu();
-            }
-          }}
+          onClick={() => setPendingDeleteMistake(m)}
           className="p-1.5 rounded-full hover:bg-errorContainer hover:text-onErrorContainer text-onSurfaceVariant fl-pressable"
           title="删除错题"
         >
@@ -1881,6 +1895,80 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
             </div>
           </div>
         </div>,
+          document.body,
+        )}
+
+      {pendingDeleteMistake &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[130] bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => {
+              if (!deletingMistakeBusy) setPendingDeleteMistake(null);
+            }}
+          >
+            <div
+              className="w-full max-w-md rounded-3xl bg-surfaceContainerHigh border border-outlineVariant/50 shadow-2xl p-5 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-errorContainer text-onErrorContainer flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-base font-bold text-onSurface">确认删除这道错题？</h3>
+                  <p className="text-xs text-onSurfaceVariant mt-1 leading-relaxed">
+                    删除后本机将无法恢复；若已配对电脑端局域网桥接，下次连接自动同步时另一端也会同步移除该错题。
+                  </p>
+                </div>
+              </div>
+
+              <div className="rounded-2xl bg-[rgb(var(--fl-block-bg))] px-3.5 py-2.5 space-y-1">
+                <div className="text-[11px] font-semibold text-primary truncate">
+                  {pendingDeleteMistake.primaryKpId} ·{' '}
+                  {KP_MAP[pendingDeleteMistake.primaryKpId]?.name || pendingDeleteMistake.title}
+                </div>
+                <div className="text-xs text-onSurfaceVariant line-clamp-2 break-words">
+                  {extractStemPreview(pendingDeleteMistake.stemLatex, 100) || pendingDeleteMistake.title}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingMistakeBusy}
+                  onClick={() => setPendingDeleteMistake(null)}
+                  className="px-4 py-2 rounded-full bg-[rgb(var(--fl-block-bg))] text-onSurface text-xs font-semibold fl-pressable disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingMistakeBusy}
+                  onClick={async () => {
+                    const targetId = pendingDeleteMistake.id;
+                    setDeletingMistakeBusy(true);
+                    try {
+                      await onDeleteMistake(targetId);
+                      setPendingDeleteMistake(null);
+                      if (!isSplitLayout) {
+                        backToKpSubmenu();
+                      }
+                    } finally {
+                      setDeletingMistakeBusy(false);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-full bg-error text-white text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable disabled:opacity-50"
+                >
+                  {deletingMistakeBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  确认删除
+                </button>
+              </div>
+            </div>
+          </div>,
           document.body,
         )}
 

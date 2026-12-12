@@ -72,6 +72,8 @@ export interface MistakeRecord {
   fsrs: FsrsCardState;
   mastered: boolean;
   createdAt: number;
+  /** 错题内容（题干、解析、图解、配图等）最后修改时间戳，独立于 FSRS 复习时间 */
+  updatedAt?: number;
 }
 
 export interface PracticeSetRecord {
@@ -119,6 +121,8 @@ export interface AppSnapshot {
   papers: PaperRecord[];
   questions: QuestionBankItem[];
   mistakes: MistakeRecord[];
+  /** 已删除错题墓碑记录：mistakeId -> deletedAt 毫秒时间戳（用于跨端双向同步删除） */
+  deletedMistakes?: Record<string, number>;
   kpStates: Record<string, KpMasteryState>;
   practiceSets: PracticeSetRecord[];
   chatSessions?: ChatSession[];
@@ -174,9 +178,129 @@ export interface MergeSummary {
   updatedQuestions: number;
   addedMistakes: number;
   updatedMistakes: number;
+  deletedMistakes: number;
   mergedKpCount: number;
   addedPracticeSets: number;
   autoSyncedBankCount: number;
+}
+
+export interface MistakeSyncManifestItem {
+  id: string;
+  primaryKpId: string;
+  stemFingerprint: string;
+  createdAt: number;
+  updatedAt: number;
+  fsrsLastReviewAt: number;
+  fsrsReps: number;
+  hasDiagram: boolean;
+  diagramSig: string;
+  imageCount: number;
+  contentSig: string;
+}
+
+function canonicalJson(val: unknown): string {
+  if (val === null || typeof val !== 'object') {
+    return JSON.stringify(val);
+  }
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => canonicalJson(item)).join(',')}]`;
+  }
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+export function computeStableHash(input: string): string {
+  // FNV-1a 32-bit，前后端（TS / Python）实现完全一致
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+export function getMistakeContentUpdatedAt(
+  m: Pick<MistakeRecord, 'updatedAt' | 'createdAt'>,
+): number {
+  if (typeof m.updatedAt === 'number' && Number.isFinite(m.updatedAt) && m.updatedAt > 0) {
+    return Math.floor(m.updatedAt);
+  }
+  return typeof m.createdAt === 'number' && Number.isFinite(m.createdAt)
+    ? Math.floor(m.createdAt)
+    : 0;
+}
+
+export function computeDiagramSig(diagram: MistakeDiagram | undefined): string {
+  if (!diagram) return '';
+  return computeStableHash(canonicalJson(diagram));
+}
+
+export function computeMistakeContentSig(m: MistakeRecord): string {
+  const imgs = getMistakeImages(m).map(
+    (u) => `${u.length}:${u.slice(0, 48)}:${u.slice(-32)}`,
+  );
+  const sigObj = {
+    title: m.title || '',
+    stemLatex: m.stemLatex || '',
+    qType: m.qType || 'solution',
+    primaryKpId: m.primaryKpId || '',
+    secondaryKpIds: m.secondaryKpIds || [],
+    thoughtTags: m.thoughtTags || [],
+    difficulty: m.difficulty || 3,
+    errorCause: m.errorCause || 'method_stuck',
+    handwritingDiagnosis: m.handwritingDiagnosis || '',
+    shanghaiSolutionMd: m.shanghaiSolutionMd || '',
+    finalAnswer: m.finalAnswer || '',
+    verificationStatus: m.verificationStatus || 'skipped',
+    verificationNote: m.verificationNote || '',
+    diagram: m.diagram ?? null,
+    images: imgs,
+  };
+  return computeStableHash(canonicalJson(sigObj));
+}
+
+export function buildMistakeSyncManifest(
+  mistakes: MistakeRecord[],
+): MistakeSyncManifestItem[] {
+  return mistakes.map((m) => ({
+    id: m.id,
+    primaryKpId: m.primaryKpId,
+    stemFingerprint: normalizeStemFingerprint(m.stemLatex),
+    createdAt: m.createdAt || 0,
+    updatedAt: getMistakeContentUpdatedAt(m),
+    fsrsLastReviewAt: m.fsrs?.lastReviewAt ?? 0,
+    fsrsReps: m.fsrs?.reps ?? 0,
+    hasDiagram: Boolean(m.diagram),
+    diagramSig: computeDiagramSig(m.diagram),
+    imageCount: getMistakeImages(m).length,
+    contentSig: computeMistakeContentSig(m),
+  }));
+}
+
+export function sanitizeDeletedMistakesMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const ts = Number(v);
+    if (k && Number.isFinite(ts) && ts > 0) {
+      out[k] = Math.floor(ts);
+    }
+  }
+  return out;
+}
+
+export function mergeDeletedMistakesMaps(
+  a?: Record<string, number>,
+  b?: Record<string, number>,
+): Record<string, number> {
+  const merged: Record<string, number> = { ...sanitizeDeletedMistakesMap(a) };
+  for (const [id, ts] of Object.entries(sanitizeDeletedMistakesMap(b))) {
+    merged[id] = Math.max(merged[id] ?? 0, ts);
+  }
+  return merged;
 }
 
 /**
@@ -262,6 +386,7 @@ export function parseIncomingSyncPayload(raw: unknown): Partial<AppSnapshot> {
     papers: hasPapers ? (obj.papers as PaperRecord[]) : [],
     questions: hasQuestions ? (obj.questions as QuestionBankItem[]) : [],
     mistakes: hasMistakes ? (obj.mistakes as MistakeRecord[]) : [],
+    deletedMistakes: sanitizeDeletedMistakesMap(obj.deletedMistakes),
     kpStates:
       obj.kpStates && typeof obj.kpStates === 'object'
         ? (obj.kpStates as Record<string, KpMasteryState>)
@@ -306,15 +431,53 @@ function mergeTwoQuestions(local: QuestionBankItem, inc: QuestionBankItem): Ques
   };
 }
 
-function mergeTwoMistakes(local: MistakeRecord, inc: MistakeRecord): MistakeRecord {
+export function mergeTwoMistakes(local: MistakeRecord, inc: MistakeRecord): MistakeRecord {
   const localReps = local.fsrs?.reps ?? 0;
   const incReps = inc.fsrs?.reps ?? 0;
   const localReviewAt = local.fsrs?.lastReviewAt ?? 0;
   const incReviewAt = inc.fsrs?.lastReviewAt ?? 0;
   const preferIncFsrs =
     incReviewAt > localReviewAt || (incReviewAt === localReviewAt && incReps > localReps);
-  const mergedImages = mergeUniqueStrings(getMistakeImages(local), getMistakeImages(inc));
 
+  const localUpdated = getMistakeContentUpdatedAt(local);
+  const incUpdated = getMistakeContentUpdatedAt(inc);
+  const createdAt = Math.min(local.createdAt || Date.now(), inc.createdAt || Date.now());
+  const nextFsrs = preferIncFsrs ? inc.fsrs : local.fsrs;
+  const nextMastered = preferIncFsrs ? inc.mastered : local.mastered;
+
+  // 若一方存在严格更新的内容修改时间戳（如编辑题干、修改/删除 SVG/3D 图解、增删图片），
+  // 内容字段以较新修改一方为准，同时 FSRS 复习进度仍独立取较新状态，互不覆盖。
+  if (incUpdated > localUpdated) {
+    const incImages = getMistakeImages(inc);
+    return {
+      ...inc,
+      id: local.id,
+      rawImageDataUrl: incImages[0],
+      rawImageDataUrls: incImages.length > 0 ? incImages : undefined,
+      diagram: inc.diagram ?? null,
+      fsrs: nextFsrs,
+      mastered: nextMastered,
+      createdAt,
+      updatedAt: incUpdated,
+    };
+  }
+
+  if (localUpdated > incUpdated) {
+    const localImages = getMistakeImages(local);
+    return {
+      ...local,
+      rawImageDataUrl: localImages[0],
+      rawImageDataUrls: localImages.length > 0 ? localImages : undefined,
+      diagram: local.diagram ?? null,
+      fsrs: nextFsrs,
+      mastered: nextMastered,
+      createdAt,
+      updatedAt: localUpdated,
+    };
+  }
+
+  // 时间戳一致（例如升级前双端已存在的历史同题）：走无损互补合并
+  const mergedImages = mergeUniqueStrings(getMistakeImages(local), getMistakeImages(inc));
   return {
     ...local,
     rawImageDataUrl: mergedImages[0],
@@ -352,9 +515,10 @@ function mergeTwoMistakes(local: MistakeRecord, inc: MistakeRecord): MistakeReco
           ? inc.codeLogs
           : undefined,
     diagram: local.diagram ?? inc.diagram ?? null,
-    fsrs: preferIncFsrs ? inc.fsrs : local.fsrs,
-    mastered: preferIncFsrs ? inc.mastered : local.mastered,
-    createdAt: Math.min(local.createdAt || Date.now(), inc.createdAt || Date.now()),
+    fsrs: nextFsrs,
+    mastered: nextMastered,
+    createdAt,
+    updatedAt: localUpdated || createdAt,
   };
 }
 
@@ -409,7 +573,12 @@ export function mergeSnapshots(
     }
   }
 
-  // 3. 合并错题本（先按 id，次按 primaryKpId + 题干指纹）
+  // 3. 合并错题本（先按 id，次按 primaryKpId + 题干指纹）并应用跨端删除墓碑
+  const mergedTombstones = mergeDeletedMistakesMaps(
+    local.deletedMistakes,
+    incoming.deletedMistakes,
+  );
+  const localOriginalIds = new Set(local.mistakes.map((m) => m.id));
   const mMap = new Map<string, MistakeRecord>();
   const mFpIndex = new Map<string, string>();
   for (const m of local.mistakes) {
@@ -420,6 +589,10 @@ export function mergeSnapshots(
   let addedMistakes = 0;
   let updatedMistakes = 0;
   for (const incM of incoming.mistakes ?? []) {
+    const incDelAt = mergedTombstones[incM.id] ?? 0;
+    if (incDelAt >= getMistakeContentUpdatedAt(incM)) {
+      continue;
+    }
     const fp = normalizeStemFingerprint(incM.stemLatex);
     const fpKey = fp ? `${incM.primaryKpId}|${fp}` : '';
     const matchId = mMap.has(incM.id) ? incM.id : fpKey ? mFpIndex.get(fpKey) : undefined;
@@ -431,6 +604,23 @@ export function mergeSnapshots(
       const existing = mMap.get(matchId)!;
       mMap.set(matchId, mergeTwoMistakes(existing, incM));
       updatedMistakes += 1;
+    }
+  }
+
+  let deletedMistakesCount = 0;
+  for (const [id, m] of Array.from(mMap.entries())) {
+    const delAt = mergedTombstones[id] ?? 0;
+    if (delAt > 0) {
+      if (delAt >= getMistakeContentUpdatedAt(m)) {
+        mMap.delete(id);
+        qMap.delete(`q_from_${id}`);
+        if (localOriginalIds.has(id)) {
+          deletedMistakesCount += 1;
+        }
+      } else {
+        // 删除之后又进行了更新编辑，清除过期墓碑
+        delete mergedTombstones[id];
+      }
     }
   }
 
@@ -500,6 +690,7 @@ export function mergeSnapshots(
       papers: nextPapers,
       questions: nextQuestions,
       mistakes: mergedMistakes,
+      deletedMistakes: mergedTombstones,
       kpStates: mergedKpStates,
       practiceSets: Array.from(psMap.values()).sort((a, b) => b.createdAt - a.createdAt),
     },
@@ -510,6 +701,7 @@ export function mergeSnapshots(
       updatedQuestions,
       addedMistakes,
       updatedMistakes,
+      deletedMistakes: deletedMistakesCount,
       mergedKpCount: Object.keys(mergedKpStates).length,
       addedPracticeSets,
       autoSyncedBankCount,
@@ -603,6 +795,10 @@ class MathRepository {
             id TEXT PRIMARY KEY,
             payload TEXT NOT NULL,
             updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS deleted_mistakes (
+            id TEXT PRIMARY KEY,
+            deleted_at INTEGER NOT NULL
           );
         `);
         this.db = db;
@@ -729,6 +925,19 @@ class MathRepository {
     } catch {
       chatRows = [];
     }
+    const deletedMistakes: Record<string, number> = {};
+    try {
+      const delRows = await db.select<Array<{ id: string; deleted_at: number }>>(
+        'SELECT id, deleted_at FROM deleted_mistakes',
+      );
+      for (const r of delRows) {
+        if (r.id && Number.isFinite(Number(r.deleted_at))) {
+          deletedMistakes[r.id] = Number(r.deleted_at);
+        }
+      }
+    } catch {
+      // ignore on older db before migration
+    }
 
     const kpStates: Record<string, KpMasteryState> = {};
     for (const r of kpRows) {
@@ -740,6 +949,7 @@ class MathRepository {
       papers: paperRows.map((r) => JSON.parse(r.payload) as PaperRecord),
       questions: qRows.map((r) => JSON.parse(r.payload) as QuestionBankItem),
       mistakes: mRows.map((r) => JSON.parse(r.payload) as MistakeRecord),
+      deletedMistakes,
       kpStates,
       practiceSets: psRows.map((r) => JSON.parse(r.payload) as PracticeSetRecord),
       chatSessions: chatRows.map((r) => JSON.parse(r.payload) as ChatSession),
@@ -764,6 +974,8 @@ class MathRepository {
           mc: number;
           mt: number;
           ml: number;
+          dc: number;
+          dt: number;
           pc: number;
           qc: number;
           ql: number;
@@ -775,6 +987,8 @@ class MathRepository {
           (SELECT COUNT(*) FROM mistakes) AS mc,
           COALESCE((SELECT MAX(created_at) FROM mistakes), 0) AS mt,
           COALESCE((SELECT SUM(LENGTH(payload)) FROM mistakes), 0) AS ml,
+          (SELECT COUNT(*) FROM deleted_mistakes) AS dc,
+          COALESCE((SELECT MAX(deleted_at) FROM deleted_mistakes), 0) AS dt,
           (SELECT COUNT(*) FROM papers) AS pc,
           (SELECT COUNT(*) FROM questions) AS qc,
           COALESCE((SELECT SUM(LENGTH(payload)) FROM questions), 0) AS ql,
@@ -783,7 +997,7 @@ class MathRepository {
       );
       const s = statRows[0];
       if (!s) return null;
-      const mistakeSig = `${s.mc}:${s.mt}:${s.ml}:${s.kc}:${s.kl}`;
+      const mistakeSig = `${s.mc}:${s.mt}:${s.ml}:${s.dc}:${s.dt}:${s.kc}:${s.kl}`;
       const paperSig = `${s.pc}:${s.qc}:${s.ql}`;
       return {
         dataVersion,
@@ -800,6 +1014,7 @@ class MathRepository {
     papers: PaperRecord[] | null;
     questions: QuestionBankItem[] | null;
     mistakes: MistakeRecord[];
+    deletedMistakes: Record<string, number>;
     kpStates: Record<string, KpMasteryState>;
   } | null> {
     const db = await this.ensureDb();
@@ -814,6 +1029,19 @@ class MathRepository {
     const kpStates: Record<string, KpMasteryState> = {};
     for (const r of kpRows) {
       kpStates[r.kp_id] = JSON.parse(r.payload) as KpMasteryState;
+    }
+    const deletedMistakes: Record<string, number> = {};
+    try {
+      const delRows = await db.select<Array<{ id: string; deleted_at: number }>>(
+        'SELECT id, deleted_at FROM deleted_mistakes',
+      );
+      for (const r of delRows) {
+        if (r.id && Number.isFinite(Number(r.deleted_at))) {
+          deletedMistakes[r.id] = Number(r.deleted_at);
+        }
+      }
+    } catch {
+      // ignore
     }
 
     let papers: PaperRecord[] | null = null;
@@ -833,6 +1061,7 @@ class MathRepository {
       papers,
       questions,
       mistakes: mRows.map((r) => JSON.parse(r.payload) as MistakeRecord),
+      deletedMistakes,
       kpStates,
     };
   }
@@ -958,19 +1187,33 @@ class MathRepository {
       };
     }
 
+    const normalizedMistake: MistakeRecord = {
+      ...mistake,
+      updatedAt: getMistakeContentUpdatedAt(mistake) || now,
+    };
+
     const db = await this.ensureDb();
     if (!db) {
       const snap = this.loadFallback();
-      snap.mistakes = [mistake, ...snap.mistakes.filter((m) => m.id !== mistake.id)];
+      snap.mistakes = [normalizedMistake, ...snap.mistakes.filter((m) => m.id !== normalizedMistake.id)];
+      if (snap.deletedMistakes) {
+        delete snap.deletedMistakes[normalizedMistake.id];
+      }
       snap.kpStates = updatedStates;
       this.saveFallback(snap);
       return updatedStates;
     }
 
     await db.execute(
-      'INSERT INTO mistakes (id, primary_kp_id, payload, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload',
-      [mistake.id, mistake.primaryKpId, JSON.stringify(mistake), mistake.createdAt],
+      'INSERT INTO mistakes (id, primary_kp_id, payload, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT(id) DO UPDATE SET primary_kp_id = excluded.primary_kp_id, payload = excluded.payload',
+      [
+        normalizedMistake.id,
+        normalizedMistake.primaryKpId,
+        JSON.stringify(normalizedMistake),
+        normalizedMistake.createdAt,
+      ],
     );
+    await db.execute('DELETE FROM deleted_mistakes WHERE id = $1', [normalizedMistake.id]);
     for (const kpId of affected) {
       await db.execute(
         'INSERT INTO kp_states (kp_id, payload) VALUES ($1, $2) ON CONFLICT(kp_id) DO UPDATE SET payload = excluded.payload',
@@ -1025,30 +1268,115 @@ class MathRepository {
     return { mistake: updatedMistake, kpStates: updatedStates };
   }
 
-  async deleteMistake(id: string): Promise<void> {
+  async deleteMistake(id: string): Promise<number> {
+    const deletedAt = Date.now();
     const db = await this.ensureDb();
     if (!db) {
       const snap = this.loadFallback();
       snap.mistakes = snap.mistakes.filter((m) => m.id !== id);
+      snap.questions = snap.questions.filter((q) => q.id !== `q_from_${id}`);
+      snap.deletedMistakes = { ...(snap.deletedMistakes ?? {}), [id]: deletedAt };
       this.saveFallback(snap);
-      return;
+      return deletedAt;
     }
     await db.execute('DELETE FROM mistakes WHERE id = $1', [id]);
+    await db.execute('DELETE FROM questions WHERE id = $1', [`q_from_${id}`]);
+    await db.execute(
+      'INSERT INTO deleted_mistakes (id, deleted_at) VALUES ($1, $2) ON CONFLICT(id) DO UPDATE SET deleted_at = MAX(deleted_mistakes.deleted_at, excluded.deleted_at)',
+      [id, deletedAt],
+    );
+    return deletedAt;
   }
 
-  async updateMistake(mistake: MistakeRecord): Promise<void> {
+  async updateMistake(mistake: MistakeRecord): Promise<MistakeRecord> {
+    const prevUpdated = getMistakeContentUpdatedAt(mistake);
+    const nextMistake: MistakeRecord = {
+      ...mistake,
+      updatedAt: Math.max(Date.now(), prevUpdated + 1),
+    };
     const db = await this.ensureDb();
     if (!db) {
       const snap = this.loadFallback();
-      snap.mistakes = snap.mistakes.map((m) => (m.id === mistake.id ? mistake : m));
+      snap.mistakes = snap.mistakes.map((m) => (m.id === nextMistake.id ? nextMistake : m));
+      if (snap.deletedMistakes) {
+        delete snap.deletedMistakes[nextMistake.id];
+      }
+      this.saveFallback(snap);
+      return nextMistake;
+    }
+    await db.execute('UPDATE mistakes SET primary_kp_id = $1, payload = $2 WHERE id = $3', [
+      nextMistake.primaryKpId,
+      JSON.stringify(nextMistake),
+      nextMistake.id,
+    ]);
+    await db.execute('DELETE FROM deleted_mistakes WHERE id = $1', [nextMistake.id]);
+    return nextMistake;
+  }
+
+  /**
+   * 增量应用局域网双向同步结果，仅针对变动错题、删除墓碑与知识点状态落库，不干扰试卷库与对话历史。
+   */
+  async applyLanMistakeSyncDelta(params: {
+    upsertMistakes: MistakeRecord[];
+    deleteMistakeIds: string[];
+    deletedMistakes: Record<string, number>;
+    kpStates?: Record<string, KpMasteryState>;
+  }): Promise<void> {
+    const { upsertMistakes, deleteMistakeIds, deletedMistakes, kpStates } = params;
+    const db = await this.ensureDb();
+    if (!db) {
+      const snap = this.loadFallback();
+      const map = new Map<string, MistakeRecord>();
+      for (const m of snap.mistakes) map.set(m.id, m);
+      for (const m of upsertMistakes) map.set(m.id, m);
+      for (const delId of deleteMistakeIds) map.delete(delId);
+      const delSet = new Set(deleteMistakeIds);
+      snap.mistakes = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+      snap.questions = snap.questions.filter((q) => {
+        if (!q.id.startsWith('q_from_')) return true;
+        return !delSet.has(q.id.slice('q_from_'.length));
+      });
+      snap.deletedMistakes = sanitizeDeletedMistakesMap(deletedMistakes);
+      if (kpStates) {
+        snap.kpStates = { ...snap.kpStates, ...kpStates };
+      }
       this.saveFallback(snap);
       return;
     }
-    await db.execute('UPDATE mistakes SET primary_kp_id = $1, payload = $2 WHERE id = $3', [
-      mistake.primaryKpId,
-      JSON.stringify(mistake),
-      mistake.id,
-    ]);
+
+    for (const m of upsertMistakes) {
+      const normalized: MistakeRecord = {
+        ...m,
+        updatedAt: getMistakeContentUpdatedAt(m) || m.createdAt || Date.now(),
+      };
+      await db.execute(
+        'INSERT INTO mistakes (id, primary_kp_id, payload, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT(id) DO UPDATE SET primary_kp_id = excluded.primary_kp_id, payload = excluded.payload',
+        [normalized.id, normalized.primaryKpId, JSON.stringify(normalized), normalized.createdAt],
+      );
+      await db.execute('DELETE FROM deleted_mistakes WHERE id = $1', [normalized.id]);
+    }
+
+    for (const delId of deleteMistakeIds) {
+      await db.execute('DELETE FROM mistakes WHERE id = $1', [delId]);
+      await db.execute('DELETE FROM questions WHERE id = $1', [`q_from_${delId}`]);
+    }
+
+    const sanitizedDel = sanitizeDeletedMistakesMap(deletedMistakes);
+    for (const [delId, delAt] of Object.entries(sanitizedDel)) {
+      await db.execute(
+        'INSERT INTO deleted_mistakes (id, deleted_at) VALUES ($1, $2) ON CONFLICT(id) DO UPDATE SET deleted_at = MAX(deleted_mistakes.deleted_at, excluded.deleted_at)',
+        [delId, delAt],
+      );
+    }
+
+    if (kpStates) {
+      for (const [kpId, st] of Object.entries(kpStates)) {
+        await db.execute(
+          'INSERT INTO kp_states (kp_id, payload) VALUES ($1, $2) ON CONFLICT(kp_id) DO UPDATE SET payload = excluded.payload',
+          [kpId, JSON.stringify(st)],
+        );
+      }
+    }
   }
 
   async savePracticeSet(ps: PracticeSetRecord): Promise<void> {
@@ -1078,6 +1406,11 @@ class MathRepository {
     await db.execute('DELETE FROM practice_sets');
     try {
       await db.execute('DELETE FROM chat_sessions');
+    } catch {
+      // ignore if table absent on older db
+    }
+    try {
+      await db.execute('DELETE FROM deleted_mistakes');
     } catch {
       // ignore if table absent on older db
     }
@@ -1111,6 +1444,12 @@ class MathRepository {
     }
     for (const cs of snapshot.chatSessions ?? []) {
       await this.saveChatSession(cs);
+    }
+    for (const [delId, delAt] of Object.entries(sanitizeDeletedMistakesMap(snapshot.deletedMistakes))) {
+      await db.execute(
+        'INSERT INTO deleted_mistakes (id, deleted_at) VALUES ($1, $2) ON CONFLICT(id) DO UPDATE SET deleted_at = MAX(deleted_mistakes.deleted_at, excluded.deleted_at)',
+        [delId, delAt],
+      );
     }
   }
 
@@ -1161,5 +1500,6 @@ export function buildNewMistakeRecord(input: {
     fsrs: initFsrsCard(Math.min(10, Math.max(1, input.difficulty * 2 - 1)), now),
     mastered: false,
     createdAt: now,
+    updatedAt: now,
   };
 }

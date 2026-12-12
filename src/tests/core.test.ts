@@ -15,7 +15,9 @@ import {
   ChatSession,
   DEFAULT_APP_SETTINGS,
   getMistakeImages,
+  buildMistakeSyncManifest,
   mergeSnapshots,
+  mergeTwoMistakes,
   mistakeToQuestionBankItem,
   normalizeStemFingerprint,
   parseIncomingSyncPayload,
@@ -29,6 +31,7 @@ import {
   getImageUploadLimits,
   getProviderCatalog,
   hasDeepSeekKey,
+  isLoopbackBridgeHost,
   modelSupportsXHigh,
   normalizeDeepSeekModel,
   normalizeKpId,
@@ -877,5 +880,128 @@ describe('桌面端渲染性能核心优化（KaTeX LRU 缓存、2D 预编译求
     const allBatch = sliceVisibleQuestions(qs, 500);
     expect(allBatch.visible.length).toBe(231);
     expect(allBatch.remaining).toBe(0);
+  });
+});
+
+describe('双端自动合并同步（SVG 覆盖、FSRS 解耦、删除墓碑传播）', () => {
+  it('mergeTwoMistakes 按 updatedAt 覆盖新版 SVG 并独立保留另一端较新的 FSRS 复习进度', () => {
+    const t0 = 1_760_000_000_000;
+    const base = buildNewMistakeRecord({
+      title: '零点压轴',
+      stemLatex: '求 $f(x)=x^2-2$ 的零点',
+      qType: 'fill_blank',
+      primaryKpId: 'M03.07',
+      secondaryKpIds: [],
+      thoughtTags: ['数形结合'],
+      difficulty: 3,
+      errorCause: 'boundary_omission',
+      handwritingDiagnosis: '旧诊断',
+      shanghaiSolutionMd: '旧解析',
+      finalAnswer: '\\pm\\sqrt{2}',
+      verificationStatus: 'verified',
+      verificationNote: '',
+      diagram: {
+        kind: '2d',
+        spec_2d: { xRange: [-2, 2], yRange: [-2, 2], curves: [{ expr: 'x^2-1' }] },
+      },
+    });
+    base.id = 'm_svg_sync';
+    base.createdAt = t0;
+    base.updatedAt = t0;
+    base.fsrs = { ...base.fsrs, lastReviewAt: t0 };
+
+    // 手机端：旧 SVG，但做了更新的 FSRS 复习（t0 + 9000）
+    const phoneSide = {
+      ...structuredClone(base),
+      fsrs: { ...base.fsrs, reps: 3, stability: 9.5, lastReviewAt: t0 + 9000 },
+      mastered: true,
+    };
+
+    // 电脑端：在 t0 + 5000 修改了新版 SVG，但没做 FSRS 复习
+    const desktopSide = {
+      ...structuredClone(base),
+      updatedAt: t0 + 5000,
+      diagram: {
+        kind: '2d' as const,
+        spec_2d: { xRange: [-4, 4] as [number, number], yRange: [-3, 5] as [number, number], curves: [{ expr: 'x^2-2' }] },
+      },
+    };
+
+    const mergedOnPhone = mergeTwoMistakes(phoneSide, desktopSide);
+    expect(mergedOnPhone.diagram?.kind).toBe('2d');
+    if (mergedOnPhone.diagram?.kind === '2d') {
+      expect(mergedOnPhone.diagram.spec_2d.curves?.[0]?.expr).toBe('x^2-2');
+      expect(mergedOnPhone.diagram.spec_2d.xRange).toEqual([-4, 4]);
+    }
+    // 手机端 FSRS 进度完整保留
+    expect(mergedOnPhone.fsrs.reps).toBe(3);
+    expect(mergedOnPhone.mastered).toBe(true);
+    expect(mergedOnPhone.updatedAt).toBe(t0 + 5000);
+
+    // 电脑端显式删除 SVG（diagram=null 且 updatedAt 更大）也应覆盖手机旧图
+    const desktopRemovedSvg = {
+      ...structuredClone(desktopSide),
+      updatedAt: t0 + 12000,
+      diagram: null,
+    };
+    const mergedAfterRemove = mergeTwoMistakes(phoneSide, desktopRemovedSvg);
+    expect(mergedAfterRemove.diagram).toBeNull();
+  });
+
+  it('mergeSnapshots 支持跨端删除墓碑同步删除并清理自动题库衍生题', () => {
+    const t0 = 1_760_000_000_000;
+    const mKeep = buildNewMistakeRecord({
+      title: '保留题',
+      stemLatex: '求 $\\sin(\\pi/6)$',
+      qType: 'fill_blank',
+      primaryKpId: 'M04.01',
+      secondaryKpIds: [],
+      thoughtTags: [],
+      difficulty: 1,
+      errorCause: 'calc_slip',
+      handwritingDiagnosis: '',
+      shanghaiSolutionMd: '1/2',
+      finalAnswer: '1/2',
+      verificationStatus: 'verified',
+      verificationNote: '',
+      diagram: null,
+    });
+    mKeep.id = 'm_keep';
+    mKeep.createdAt = t0;
+    mKeep.updatedAt = t0;
+
+    const mDel = { ...structuredClone(mKeep), id: 'm_del', stemLatex: '将被同步删掉的题' };
+
+    const localSnap = {
+      settings: DEFAULT_APP_SETTINGS,
+      papers: [],
+      questions: [mistakeToQuestionBankItem(mKeep, 1), mistakeToQuestionBankItem(mDel, 2)],
+      mistakes: [mKeep, mDel],
+      deletedMistakes: {},
+      kpStates: { 'M04.01': createInitialKpState('M04.01', t0) },
+      practiceSets: [],
+    };
+
+    const incomingPack = parseIncomingSyncPayload({
+      kind: 'mistakes_pack',
+      mistakes: [mKeep],
+      deletedMistakes: { m_del: t0 + 4000 },
+      kpStates: {},
+    });
+
+    const { merged, summary } = mergeSnapshots(localSnap, incomingPack);
+    expect(summary.deletedMistakes).toBe(1);
+    expect(merged.mistakes.map((m) => m.id)).toEqual(['m_keep']);
+    expect(merged.questions.some((q) => q.id === 'q_from_m_del')).toBe(false);
+    expect(merged.deletedMistakes?.m_del).toBe(t0 + 4000);
+
+    // manifest 与 loopback 辅助判断
+    const manifest = buildMistakeSyncManifest(merged.mistakes);
+    expect(manifest).toHaveLength(1);
+    expect(manifest[0].id).toBe('m_keep');
+    expect(manifest[0].contentSig).toHaveLength(8);
+    expect(isLoopbackBridgeHost('http://127.0.0.1:18765')).toBe(true);
+    expect(isLoopbackBridgeHost('http://localhost:18765')).toBe(true);
+    expect(isLoopbackBridgeHost('http://192.168.1.12:18765')).toBe(false);
   });
 });

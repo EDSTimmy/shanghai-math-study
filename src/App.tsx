@@ -17,10 +17,13 @@ import {
   AppSnapshot,
   AUTO_MISTAKE_PAPER_ID,
   buildMistakeAutoPaper,
+  buildMistakeSyncManifest,
   ChatSession,
   DbChangeFingerprint,
   DEFAULT_APP_SETTINGS,
+  getMistakeContentUpdatedAt,
   getMistakeImages,
+  mergeDeletedMistakesMaps,
   MergeSnapshotOptions,
   MergeSummary,
   MistakeRecord,
@@ -30,7 +33,7 @@ import {
   repository,
   syncMissingMistakesToBank,
 } from './db/repository';
-import { buildScientificProfile } from './engine/bktDag';
+import { buildScientificProfile, KpMasteryState } from './engine/bktDag';
 import { FsrsRating } from './engine/fsrs';
 import { QuestionBankItem } from './engine/irtPaperBuilder';
 import { applyMaterialYouTheme } from './theme/materialYou';
@@ -63,6 +66,8 @@ import {
   formatErrorMessage,
   formatSelectionSummary,
   GeminiThinkingLevel,
+  isLoopbackBridgeHost,
+  isTauriRuntime,
   MistakeAnalyzeSelection,
   normalizeSelection,
   runGeminiTask,
@@ -90,6 +95,14 @@ export interface GlobalTaskState {
   onFallbackClipboard?: () => void;
 }
 
+export interface LanMistakeSyncReport {
+  pulledCount: number;
+  pushedCount: number;
+  deletedLocalCount: number;
+  deletedRemoteCount: number;
+  totalMistakes: number;
+}
+
 const TAB_TITLES: Record<TabId, string> = {
   dashboard: '概览',
   papers: '试卷库',
@@ -114,6 +127,9 @@ export function App() {
   const syncedRemoteMistakeIdsRef = useRef<Set<string>>(new Set());
   const lastDbFingerprintRef = useRef<DbChangeFingerprint | null>(null);
   const lastDbCheckAtRef = useRef<number>(0);
+  const lanSyncInFlightRef = useRef<boolean>(false);
+  const lastLanSyncAtRef = useRef<number>(0);
+  const pendingLanSyncTimerRef = useRef<number | null>(null);
   const [clipboardFallbackJob, setClipboardFallbackJob] = useState<AnalysisQueueJob | null>(null);
 
   const [globalTask, setGlobalTask] = useState<GlobalTaskState>({
@@ -258,6 +274,7 @@ export function App() {
         papers: reloaded.papers ?? prev.papers,
         questions: reloaded.questions ?? prev.questions,
         mistakes: reloaded.mistakes,
+        deletedMistakes: reloaded.deletedMistakes,
         kpStates: reloaded.kpStates,
       }));
     } catch {
@@ -289,6 +306,221 @@ export function App() {
 
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+
+  const syncWithAntigravityBridge = useCallback(
+    async (opts?: { force?: boolean; silent?: boolean }): Promise<LanMistakeSyncReport | null> => {
+      if (!isTauriRuntime()) return null;
+      const ai = snapshotRef.current.settings.ai;
+      const host = (ai.antigravityHost || '').trim();
+      const token = (ai.antigravityToken || '').trim();
+      if (!host || !token || isLoopbackBridgeHost(host)) {
+        return null;
+      }
+      if (lanSyncInFlightRef.current) return null;
+      const now = Date.now();
+      if (!opts?.force && now - lastLanSyncAtRef.current < 12000) {
+        return null;
+      }
+
+      lanSyncInFlightRef.current = true;
+      try {
+        const cur = snapshotRef.current;
+        const manifest = buildMistakeSyncManifest(cur.mistakes);
+        const diffRes = await antigravityBridgeApi.syncMistakesDiff(ai, {
+          clientMistakes: manifest as unknown as Array<Record<string, unknown>>,
+          deletedMistakes: cur.deletedMistakes ?? {},
+          kpStates: cur.kpStates,
+        });
+        if (!diffRes.ok) {
+          throw new Error('电脑端同步接口返回异常状态');
+        }
+
+        const upsertMap = new Map<string, MistakeRecord>();
+        for (const raw of diffRes.pushToClient ?? []) {
+          const rec = raw as unknown as MistakeRecord;
+          if (rec?.id) {
+            upsertMap.set(rec.id, rec);
+          }
+        }
+
+        let finalDeleted = mergeDeletedMistakesMaps(cur.deletedMistakes, diffRes.deletedMistakes);
+        let finalKpStates: Record<string, KpMasteryState> = {
+          ...cur.kpStates,
+          ...((diffRes.kpStates ?? {}) as unknown as Record<string, KpMasteryState>),
+        };
+        const replacedClientIds = new Set<string>();
+        let pushedCount = 0;
+
+        const needIds = Array.isArray(diffRes.needFromClient) ? diffRes.needFromClient : [];
+        if (needIds.length > 0) {
+          const needSet = new Set(needIds);
+          const recordsToPush = snapshotRef.current.mistakes.filter((m) => needSet.has(m.id));
+          if (recordsToPush.length > 0) {
+            const pushRes = await antigravityBridgeApi.syncMistakesPush(ai, {
+              records: recordsToPush as unknown as Array<Record<string, unknown>>,
+              deletedMistakes: finalDeleted,
+              kpStates: finalKpStates,
+            });
+            if (!pushRes.ok) {
+              throw new Error('上传变更错题到电脑端失败');
+            }
+            pushedCount = recordsToPush.length;
+            for (const raw of pushRes.mergedRecords ?? []) {
+              const rec = raw as unknown as MistakeRecord;
+              if (rec?.id) {
+                upsertMap.set(rec.id, rec);
+              }
+            }
+            for (const oldId of pushRes.replacedClientIds ?? []) {
+              if (oldId) replacedClientIds.add(oldId);
+            }
+            finalDeleted = mergeDeletedMistakesMaps(finalDeleted, pushRes.deletedMistakes);
+            if (pushRes.kpStates) {
+              finalKpStates = {
+                ...finalKpStates,
+                ...(pushRes.kpStates as unknown as Record<string, KpMasteryState>),
+              };
+            }
+          }
+        }
+
+        const latest = snapshotRef.current;
+        const latestById = new Map<string, MistakeRecord>();
+        for (const m of latest.mistakes) {
+          latestById.set(m.id, m);
+        }
+
+        const upsertList: MistakeRecord[] = [];
+        for (const inc of upsertMap.values()) {
+          const localCur = latestById.get(inc.id);
+          if (
+            localCur &&
+            getMistakeContentUpdatedAt(localCur) > getMistakeContentUpdatedAt(inc)
+          ) {
+            continue;
+          }
+          upsertList.push(inc);
+        }
+
+        const deleteIdSet = new Set<string>(replacedClientIds);
+        for (const m of latest.mistakes) {
+          const delAt = finalDeleted[m.id] ?? 0;
+          if (delAt > 0 && delAt >= getMistakeContentUpdatedAt(m)) {
+            deleteIdSet.add(m.id);
+          }
+        }
+        const deleteIds = Array.from(deleteIdSet);
+
+        const prevDeleted = latest.deletedMistakes ?? {};
+        const deletedMapChanged =
+          Object.keys(finalDeleted).length !== Object.keys(prevDeleted).length ||
+          Object.entries(finalDeleted).some(([k, v]) => prevDeleted[k] !== v);
+
+        if (upsertList.length > 0 || deleteIds.length > 0 || deletedMapChanged) {
+          await repository.applyLanMistakeSyncDelta({
+            upsertMistakes: upsertList,
+            deleteMistakeIds: deleteIds,
+            deletedMistakes: finalDeleted,
+            kpStates: finalKpStates,
+          });
+
+          setSnapshot((prev) => {
+            const mMap = new Map<string, MistakeRecord>();
+            for (const m of prev.mistakes) mMap.set(m.id, m);
+            for (const u of upsertList) mMap.set(u.id, u);
+            for (const did of deleteIds) mMap.delete(did);
+            const nextMistakes = Array.from(mMap.values()).sort(
+              (a, b) => b.createdAt - a.createdAt,
+            );
+            const nextQuestions =
+              deleteIds.length > 0
+                ? prev.questions.filter((q) => {
+                    if (!q.id.startsWith('q_from_')) return true;
+                    return !deleteIdSet.has(q.id.slice('q_from_'.length));
+                  })
+                : prev.questions;
+            return {
+              ...prev,
+              mistakes: nextMistakes,
+              questions: nextQuestions,
+              deletedMistakes: finalDeleted,
+              kpStates: { ...prev.kpStates, ...finalKpStates },
+            };
+          });
+        }
+
+        lastLanSyncAtRef.current = Date.now();
+        return {
+          pulledCount: diffRes.pushToClient?.length ?? 0,
+          pushedCount,
+          deletedLocalCount: deleteIds.length,
+          deletedRemoteCount: diffRes.serverDeletedCount ?? 0,
+          totalMistakes: diffRes.serverMistakeCount ?? snapshotRef.current.mistakes.length,
+        };
+      } catch (err) {
+        if (!opts?.silent) {
+          throw err;
+        }
+        return null;
+      } finally {
+        lanSyncInFlightRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const scheduleBackgroundLanSync = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    const ai = snapshotRef.current.settings.ai;
+    if (!ai.antigravityHost?.trim() || !ai.antigravityToken?.trim() || isLoopbackBridgeHost(ai.antigravityHost)) {
+      return;
+    }
+    if (pendingLanSyncTimerRef.current !== null) {
+      window.clearTimeout(pendingLanSyncTimerRef.current);
+    }
+    pendingLanSyncTimerRef.current = window.setTimeout(() => {
+      pendingLanSyncTimerRef.current = null;
+      void syncWithAntigravityBridge({ force: true, silent: true });
+    }, 1000);
+  }, [syncWithAntigravityBridge]);
+
+  const bridgeHostCfg = snapshot.settings.ai.antigravityHost ?? '';
+  const bridgeTokenCfg = snapshot.settings.ai.antigravityToken ?? '';
+
+  useEffect(() => {
+    if (loading) return;
+    if (!bridgeHostCfg.trim() || !bridgeTokenCfg.trim() || isLoopbackBridgeHost(bridgeHostCfg)) {
+      return;
+    }
+    void syncWithAntigravityBridge({ force: true, silent: true });
+
+    const onFocus = () => void syncWithAntigravityBridge({ force: false, silent: true });
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void syncWithAntigravityBridge({ force: false, silent: true });
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [loading, bridgeHostCfg, bridgeTokenCfg, syncWithAntigravityBridge]);
+
+  useEffect(() => {
+    if (!loading && (tab === 'mistakes' || tab === 'dashboard')) {
+      void syncWithAntigravityBridge({ force: false, silent: true });
+    }
+  }, [loading, tab, syncWithAntigravityBridge]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingLanSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingLanSyncTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleUpdateSettings = useCallback(async (next: AppSettingsState) => {
     await repository.saveSettings(next);
@@ -417,43 +649,68 @@ export function App() {
       nextQuestions = [bankItem, ...cur.questions.filter((q) => q.id !== bankItem.id)];
     }
 
-    setSnapshot((prev) => ({
-      ...prev,
-      papers: nextPapers,
-      questions: nextQuestions,
-      mistakes: [m, ...prev.mistakes],
-      kpStates: nextKpStates,
-    }));
-  }, []);
+    setSnapshot((prev) => {
+      const nextDel = { ...(prev.deletedMistakes ?? {}) };
+      delete nextDel[m.id];
+      return {
+        ...prev,
+        papers: nextPapers,
+        questions: nextQuestions,
+        mistakes: [m, ...prev.mistakes.filter((x) => x.id !== m.id)],
+        deletedMistakes: nextDel,
+        kpStates: nextKpStates,
+      };
+    });
+    scheduleBackgroundLanSync();
+  }, [scheduleBackgroundLanSync]);
 
-  const handleReviewFsrs = useCallback(async (m: MistakeRecord, rating: FsrsRating) => {
-    const { mistake, kpStates } = await repository.reviewMistakeFsrs(
-      m,
-      rating,
-      snapshotRef.current.kpStates,
-    );
-    setSnapshot((prev) => ({
-      ...prev,
-      mistakes: prev.mistakes.map((x) => (x.id === mistake.id ? mistake : x)),
-      kpStates,
-    }));
-  }, []);
+  const handleReviewFsrs = useCallback(
+    async (m: MistakeRecord, rating: FsrsRating) => {
+      const { mistake, kpStates } = await repository.reviewMistakeFsrs(
+        m,
+        rating,
+        snapshotRef.current.kpStates,
+      );
+      setSnapshot((prev) => ({
+        ...prev,
+        mistakes: prev.mistakes.map((x) => (x.id === mistake.id ? mistake : x)),
+        kpStates,
+      }));
+      scheduleBackgroundLanSync();
+    },
+    [scheduleBackgroundLanSync],
+  );
 
-  const handleDeleteMistake = useCallback(async (id: string) => {
-    await repository.deleteMistake(id);
-    setSnapshot((prev) => ({
-      ...prev,
-      mistakes: prev.mistakes.filter((m) => m.id !== id),
-    }));
-  }, []);
+  const handleDeleteMistake = useCallback(
+    async (id: string) => {
+      const deletedAt = await repository.deleteMistake(id);
+      setSnapshot((prev) => ({
+        ...prev,
+        mistakes: prev.mistakes.filter((m) => m.id !== id),
+        questions: prev.questions.filter((q) => q.id !== `q_from_${id}`),
+        deletedMistakes: { ...(prev.deletedMistakes ?? {}), [id]: deletedAt },
+      }));
+      scheduleBackgroundLanSync();
+    },
+    [scheduleBackgroundLanSync],
+  );
 
-  const handleUpdateMistake = useCallback(async (m: MistakeRecord) => {
-    await repository.updateMistake(m);
-    setSnapshot((prev) => ({
-      ...prev,
-      mistakes: prev.mistakes.map((x) => (x.id === m.id ? m : x)),
-    }));
-  }, []);
+  const handleUpdateMistake = useCallback(
+    async (m: MistakeRecord) => {
+      const saved = await repository.updateMistake(m);
+      setSnapshot((prev) => {
+        const nextDel = { ...(prev.deletedMistakes ?? {}) };
+        delete nextDel[saved.id];
+        return {
+          ...prev,
+          mistakes: prev.mistakes.map((x) => (x.id === saved.id ? saved : x)),
+          deletedMistakes: nextDel,
+        };
+      });
+      scheduleBackgroundLanSync();
+    },
+    [scheduleBackgroundLanSync],
+  );
 
   const handleSavePracticeSet = useCallback(async (ps: PracticeSetRecord) => {
     await repository.savePracticeSet(ps);
@@ -1084,6 +1341,7 @@ export function App() {
         onRestoreSnapshot={handleRestoreSnapshot}
         onMergeSnapshot={handleMergeSnapshot}
         onSyncMistakesToBank={handleSyncMistakesToBank}
+        onSyncWithBridge={() => syncWithAntigravityBridge({ force: true, silent: false })}
       />
     ),
     [
@@ -1095,6 +1353,7 @@ export function App() {
       handleRestoreSnapshot,
       handleMergeSnapshot,
       handleSyncMistakesToBank,
+      syncWithAntigravityBridge,
     ],
   );
 

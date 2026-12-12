@@ -927,6 +927,39 @@ export async function bridgeHttpCall<T = unknown>(
   });
 }
 
+export function isLoopbackBridgeHost(rawHost?: string): boolean {
+  const s = (rawHost || '').trim().toLowerCase();
+  if (!s) return true;
+  try {
+    const u = new URL(s.includes('://') ? s : `http://${s}`);
+    const h = u.hostname.replace(/^\[|\]$/g, '');
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '0.0.0.0';
+  } catch {
+    return false;
+  }
+}
+
+export interface BridgeSyncDiffResponse {
+  ok: boolean;
+  needFromClient: string[];
+  pushToClient: Array<Record<string, unknown>>;
+  deletedMistakes: Record<string, number>;
+  kpStates: Record<string, Record<string, unknown>>;
+  serverDeletedCount: number;
+  serverMistakeCount: number;
+}
+
+export interface BridgeSyncPushResponse {
+  ok: boolean;
+  mergedRecords: Array<Record<string, unknown>>;
+  replacedClientIds: string[];
+  deletedMistakes: Record<string, number>;
+  kpStates: Record<string, Record<string, unknown>>;
+  serverAddedCount: number;
+  serverUpdatedCount: number;
+  serverMistakeCount: number;
+}
+
 export const antigravityBridgeApi = {
   health: (host: string) =>
     invoke<{ ok: boolean; service: string; port: number; acpAlive: boolean }>(
@@ -998,6 +1031,36 @@ export const antigravityBridgeApi = {
       '/v1/mathstudy/chat/cancel',
       { sessionId },
       15,
+    ),
+  syncMistakesDiff: (
+    settings: Pick<AiSettings, 'antigravityHost' | 'antigravityToken'>,
+    payload: {
+      clientMistakes: Array<Record<string, unknown>>;
+      deletedMistakes: Record<string, number>;
+      kpStates: Record<string, unknown>;
+    },
+  ) =>
+    bridgeHttpCall<BridgeSyncDiffResponse>(
+      settings,
+      'POST',
+      '/v1/mathstudy/mistakes/sync-diff',
+      payload,
+      25,
+    ),
+  syncMistakesPush: (
+    settings: Pick<AiSettings, 'antigravityHost' | 'antigravityToken'>,
+    payload: {
+      records: Array<Record<string, unknown>>;
+      deletedMistakes: Record<string, number>;
+      kpStates: Record<string, unknown>;
+    },
+  ) =>
+    bridgeHttpCall<BridgeSyncPushResponse>(
+      settings,
+      'POST',
+      '/v1/mathstudy/mistakes/sync-push',
+      payload,
+      60,
     ),
 };
 

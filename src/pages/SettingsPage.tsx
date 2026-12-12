@@ -47,6 +47,7 @@ import {
   PrismSegmentedControl,
 } from '../components/PrismUI';
 import { registerBackHandler } from '../utils/backNavigation';
+import type { LanMistakeSyncReport } from '../App';
 
 interface SettingsPageProps {
   settings: AppSettingsState;
@@ -61,6 +62,7 @@ interface SettingsPageProps {
     options?: MergeSnapshotOptions,
   ) => Promise<MergeSummary>;
   onSyncMistakesToBank: () => Promise<number>;
+  onSyncWithBridge?: () => Promise<LanMistakeSyncReport | null>;
 }
 
 interface PendingImportBundle {
@@ -83,6 +85,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
   onRestoreSnapshot,
   onMergeSnapshot,
   onSyncMistakesToBank,
+  onSyncWithBridge,
 }) => {
   const [testingProvider, setTestingProvider] = useState<'api' | 'deepseek' | 'antigravity' | null>(null);
   const [geminiTestRes, setGeminiTestRes] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -200,9 +203,24 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
         await updateAi({ antigravityModelsCache: models });
       }
       const mistakeCnt = meta.dbStats?.mistakeCount ?? 0;
+      let syncNote = '';
+      if (onSyncWithBridge) {
+        const rep = await onSyncWithBridge();
+        if (rep) {
+          const syncParts: string[] = [];
+          if (rep.pulledCount > 0) syncParts.push(`拉取 ${rep.pulledCount} 题`);
+          if (rep.pushedCount > 0) syncParts.push(`上传 ${rep.pushedCount} 题`);
+          if (rep.deletedLocalCount > 0) syncParts.push(`本机同步删除 ${rep.deletedLocalCount} 题`);
+          if (rep.deletedRemoteCount > 0) syncParts.push(`电脑同步删除 ${rep.deletedRemoteCount} 题`);
+          syncNote =
+            syncParts.length > 0
+              ? `；双端错题已自动合并（${syncParts.join('、')}）`
+              : '；双端错题本已完全一致';
+        }
+      }
       setAgyTestRes({
         ok: true,
-        msg: `连接成功！已同步电脑端 ${models.length} 个模型挡位，电脑错题库当前共 ${mistakeCnt} 题。`,
+        msg: `连接成功！已同步电脑端 ${models.length} 个模型挡位，电脑错题库当前共 ${mistakeCnt} 题${syncNote}。`,
       });
     } catch (e) {
       setAgyTestRes({ ok: false, msg: formatErrorMessage(e) });
@@ -252,6 +270,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
       kind: 'mistakes_pack',
       exportedAt: Date.now(),
       mistakes: snapshot.mistakes,
+      deletedMistakes: snapshot.deletedMistakes ?? {},
       kpStates: snapshot.kpStates,
     };
     downloadJson(pack, `mathstudy-mistakes-${new Date().toISOString().slice(0, 10)}.json`);
@@ -289,6 +308,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
     const parts = [
       `新增错题 ${s.addedMistakes} 道`,
       s.updatedMistakes > 0 ? `互补更新错题 ${s.updatedMistakes} 道` : '',
+      s.deletedMistakes > 0 ? `同步删除错题 ${s.deletedMistakes} 道` : '',
       !isMobileApp && (s.addedPapers > 0 || s.addedQuestions > 0)
         ? `新增试卷 ${s.addedPapers} 份 · ${s.addedQuestions} 题`
         : '',
@@ -748,10 +768,10 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                 ) : (
                   <Wifi className="w-3.5 h-3.5" />
                 )}
-                测试连接并同步模型列表
+                测试连接并双向同步
               </button>
               <span className="text-[11px] text-onSurfaceVariant">
-                仅开放家庭内网业务队列，解析直接同步双端错题库
+                每次连接自动合并双端错题（含 SVG 修改与删题同步）
               </span>
             </div>
 
