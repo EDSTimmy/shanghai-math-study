@@ -342,7 +342,7 @@ export function PrismNavigationDock<T extends string>({
   return (
     <div
       aria-hidden={hidden}
-      className={`no-print fixed left-4 right-4 z-30 mx-auto max-w-[440px] transition-[transform,opacity] duration-250 ease-out ${
+      className={`no-print fixed left-4 right-4 z-30 mx-auto max-w-[440px] transform-gpu will-change-transform transition-[transform,opacity] duration-280 ease-[cubic-bezier(0.22,1,0.36,1)] ${
         hidden ? 'translate-y-[140%] opacity-0 pointer-events-none' : 'translate-y-0 opacity-100'
       }`}
       style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)' }}
@@ -474,7 +474,7 @@ export function PrismNavigationBar<T extends string>({
     <nav
       aria-label="主导航"
       aria-hidden={hidden}
-      className={`no-print shrink-0 bg-[rgb(var(--fl-card-bg))] px-1 grid transition-[max-height,opacity,padding] duration-250 ease-out overflow-hidden ${
+      className={`no-print shrink-0 bg-[rgb(var(--fl-card-bg))] px-1 grid transition-[max-height,opacity,padding] duration-260 ease-[cubic-bezier(0.22,1,0.36,1)] overflow-hidden ${
         hidden
           ? 'max-h-0 opacity-0 pointer-events-none border-t-0 py-0'
           : 'max-h-24 opacity-100 border-t border-outlineVariant/35 pt-1.5 pb-2 safe-pb'

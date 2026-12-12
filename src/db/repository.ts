@@ -155,6 +155,13 @@ export const DEFAULT_APP_SETTINGS: AppSettingsState = {
       model: 'gemini-4-hydrogen',
       effort: 'high',
     },
+    variantConfig: {
+      provider: 'api',
+      model: 'gemini-4-hydrogen',
+      effort: 'high',
+      enableIndependentVerify: true,
+      enableCodeExecution: true,
+    },
   },
   theme: {
     seedId: 'sky',

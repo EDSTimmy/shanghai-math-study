@@ -688,7 +688,7 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
             return (
               <div
                 key={msg.id}
-                className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} space-y-1.5`}
+                className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} space-y-1.5 animate-msg-in`}
               >
                 {isUser ? (
                   <div className="max-w-[88%] rounded-[22px] bg-primaryContainer/75 text-onSurface px-4 py-3 space-y-2 border border-primary/25">
@@ -759,7 +759,7 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
         )}
 
         {sending && (
-          <div className="w-full max-w-[96%] rounded-[22px] bg-[rgb(var(--fl-card-bg))] border border-primary/40 px-4 py-3.5 space-y-2">
+          <div className="w-full max-w-[96%] rounded-[22px] bg-[rgb(var(--fl-card-bg))] border border-primary/40 px-4 py-3.5 space-y-2 animate-msg-in">
             <div className="text-[11px] font-semibold text-primary flex items-center gap-2">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               <span>
@@ -780,156 +780,180 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
         <div ref={scrollEndRef} />
       </div>
 
-      {/* 底部互斥切换区：移动端隐藏主菜单时贴底展示输入框；显示主菜单时隐藏输入框并浮现「展开对话框」按钮 */}
-      {hideComposerOnMobile ? (
-        <div className="shrink-0 pt-2 pb-1 flex justify-center">
-          <button
-            type="button"
-            onClick={() => {
-              onToggleMobileNav?.(false);
-              window.setTimeout(() => inputRef.current?.focus(), 80);
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-onPrimary text-xs font-bold shadow-lg hover:brightness-95 active:scale-95 transition-all fl-pressable"
+      {/* 底部互斥切换区（无硬切双层 GPU 弹簧收展）：隐藏主菜单时输入框丝滑上浮；显示主菜单时输入框柔和折叠并浮现「展开对话框」 */}
+      <div className="shrink-0">
+        {isMobilePortrait && (
+          <div
+            aria-hidden={!hideComposerOnMobile}
+            className={`grid transition-[grid-template-rows,opacity,transform] duration-260 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              hideComposerOnMobile
+                ? 'grid-rows-[1fr] opacity-100 translate-y-0'
+                : 'grid-rows-[0fr] opacity-0 translate-y-2 pointer-events-none'
+            }`}
           >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>展开对话框</span>
-            <ChevronUp className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      ) : (
-        <div className="shrink-0 pt-2 pb-2.5">
-          <div className="rounded-[26px] bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/60 p-3 space-y-2 shadow-sm">
-            {draftMistakeCtx && (
-              <div className="rounded-2xl bg-primaryContainer/45 border border-primary/40 px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                <div className="min-w-0 flex-1">
-                  <div className="font-bold text-primary truncate">
-                    待发送错题：{draftMistakeCtx.primaryKpId} {draftMistakeCtx.kpName}
-                  </div>
-                  <div className="text-[11px] text-onSurfaceVariant truncate">
-                    发送时将自动携带题干、{draftMistakeCtx.images.length} 张原图及完整解析
-                  </div>
-                </div>
+            <div className="overflow-hidden">
+              <div className="pt-2 pb-1 flex justify-center">
                 <button
                   type="button"
-                  onClick={() => setDraftMistakeCtx(null)}
-                  className="p-1 rounded-full hover:bg-surface/40 text-onSurfaceVariant shrink-0"
-                  title="移除错题附带"
+                  onClick={() => {
+                    onToggleMobileNav?.(false);
+                    window.setTimeout(() => inputRef.current?.focus(), 140);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-onPrimary text-xs font-bold shadow-lg hover:brightness-95 transition-[transform,filter] duration-150 fl-pressable"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>展开对话框</span>
+                  <ChevronUp className="w-3.5 h-3.5" />
                 </button>
               </div>
-            )}
+            </div>
+          </div>
+        )}
 
-            {draftImages.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {draftImages.map((img) => (
-                  <div
-                    key={img.id}
-                    className="relative w-14 h-14 rounded-xl overflow-hidden bg-white border border-outlineVariant/50"
-                  >
-                    <img src={img.dataUrl} alt="附图" className="w-full h-full object-cover" />
+        <div
+          aria-hidden={hideComposerOnMobile}
+          className={`grid transition-[grid-template-rows,opacity,transform] duration-260 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            hideComposerOnMobile
+              ? 'grid-rows-[0fr] opacity-0 translate-y-3 pointer-events-none'
+              : 'grid-rows-[1fr] opacity-100 translate-y-0'
+          }`}
+        >
+          <div className="overflow-hidden">
+            <div className="pt-2 pb-2.5">
+              <div className="rounded-[26px] bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/60 p-3 space-y-2 shadow-sm">
+                {draftMistakeCtx && (
+                  <div className="rounded-2xl bg-primaryContainer/45 border border-primary/40 px-3 py-2 flex items-center justify-between gap-2 text-xs animate-fade-in">
+                    <div className="min-w-0 flex-1">
+                      <div className="font-bold text-primary truncate">
+                        待发送错题：{draftMistakeCtx.primaryKpId} {draftMistakeCtx.kpName}
+                      </div>
+                      <div className="text-[11px] text-onSurfaceVariant truncate">
+                        发送时将自动携带题干、{draftMistakeCtx.images.length} 张原图及完整解析
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        setDraftImages((prev) => prev.filter((item) => item.id !== img.id))
-                      }
-                      className="absolute right-0.5 top-0.5 w-5 h-5 rounded-full bg-black/70 text-white flex items-center justify-center"
+                      onClick={() => setDraftMistakeCtx(null)}
+                      className="p-1 rounded-full hover:bg-surface/40 text-onSurfaceVariant shrink-0"
+                      title="移除错题附带"
                     >
-                      <X className="w-3 h-3" />
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                ))}
-              </div>
-            )}
-
-            <textarea
-              ref={inputRef}
-              rows={2}
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              onKeyDown={(e) => {
-                if (
-                  e.key === 'Enter' &&
-                  !e.shiftKey &&
-                  typeof window !== 'undefined' &&
-                  window.innerWidth >= 768
-                ) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              placeholder="输入数学问题，或上传图片与错题继续追问..."
-              className="w-full resize-none bg-transparent text-sm text-onSurface placeholder:text-onSurfaceVariant/75 focus:outline-none px-1 leading-relaxed"
-            />
-
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <div className="flex items-center gap-1 min-w-0">
-                {isMobilePortrait && (
-                  <button
-                    type="button"
-                    onClick={() => onToggleMobileNav?.(true)}
-                    className="w-8 h-8 rounded-full bg-[rgb(var(--fl-block-bg))] hover:bg-primaryContainer text-onSurfaceVariant hover:text-onPrimaryContainer flex items-center justify-center shrink-0 transition-colors fl-pressable"
-                    title="隐藏对话框并显示主菜单"
-                    aria-label="隐藏对话框并显示主菜单"
-                  >
-                    <LayoutGrid className="w-4 h-4" />
-                  </button>
                 )}
 
-                <label
-                  className="w-8 h-8 rounded-full hover:bg-[rgb(var(--fl-block-bg))] text-onSurfaceVariant flex items-center justify-center cursor-pointer fl-pressable shrink-0"
-                  title="添加图片"
-                >
-                  <Plus className="w-5 h-5" />
-                  <input
-                    type="file"
-                    accept="image/*"
-                    multiple
-                    className="hidden"
-                    onChange={handlePickImages}
-                  />
-                </label>
+                {draftImages.length > 0 && (
+                  <div className="flex flex-wrap gap-2 animate-fade-in">
+                    {draftImages.map((img) => (
+                      <div
+                        key={img.id}
+                        className="relative w-14 h-14 rounded-xl overflow-hidden bg-white border border-outlineVariant/50"
+                      >
+                        <img src={img.dataUrl} alt="附图" className="w-full h-full object-cover" />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftImages((prev) => prev.filter((item) => item.id !== img.id))
+                          }
+                          className="absolute right-0.5 top-0.5 w-5 h-5 rounded-full bg-black/70 text-white flex items-center justify-center"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
-                <button
-                  type="button"
-                  onClick={() => setPickerOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full hover:bg-[rgb(var(--fl-block-bg))] text-xs font-medium text-onSurface transition-colors min-w-0 fl-pressable"
-                >
-                  <img
-                    src={appIconUrl}
-                    alt=""
-                    className="w-4 h-4 rounded-[5px] bg-white p-0.5 object-contain shrink-0"
-                  />
-                  <span className="truncate font-semibold">{selSummary.modelLabel}</span>
-                  <span className="text-onSurfaceVariant shrink-0">{selSummary.effortLabel}</span>
-                  <ChevronDown className="w-3.5 h-3.5 text-onSurfaceVariant shrink-0" />
-                </button>
+                <textarea
+                  ref={inputRef}
+                  rows={2}
+                  value={inputText}
+                  onChange={(e) => setInputText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === 'Enter' &&
+                      !e.shiftKey &&
+                      typeof window !== 'undefined' &&
+                      window.innerWidth >= 768
+                    ) {
+                      e.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                  placeholder="输入数学问题，或上传图片与错题继续追问..."
+                  className="w-full resize-none bg-transparent text-sm text-onSurface placeholder:text-onSurfaceVariant/75 focus:outline-none px-1 leading-relaxed"
+                />
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <div className="flex items-center gap-1 min-w-0">
+                    {isMobilePortrait && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleMobileNav?.(true)}
+                        className="w-8 h-8 rounded-full bg-[rgb(var(--fl-block-bg))] hover:bg-primaryContainer text-onSurfaceVariant hover:text-onPrimaryContainer flex items-center justify-center shrink-0 transition-colors fl-pressable"
+                        title="隐藏对话框并显示主菜单"
+                        aria-label="隐藏对话框并显示主菜单"
+                      >
+                        <LayoutGrid className="w-4 h-4" />
+                      </button>
+                    )}
+
+                    <label
+                      className="w-8 h-8 rounded-full hover:bg-[rgb(var(--fl-block-bg))] text-onSurfaceVariant flex items-center justify-center cursor-pointer fl-pressable shrink-0"
+                      title="添加图片"
+                    >
+                      <Plus className="w-5 h-5" />
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="hidden"
+                        onChange={handlePickImages}
+                      />
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() => setPickerOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full hover:bg-[rgb(var(--fl-block-bg))] text-xs font-medium text-onSurface transition-colors min-w-0 fl-pressable"
+                    >
+                      <img
+                        src={appIconUrl}
+                        alt=""
+                        className="w-4 h-4 rounded-[5px] bg-white p-0.5 object-contain shrink-0"
+                      />
+                      <span className="truncate font-semibold">{selSummary.modelLabel}</span>
+                      <span className="text-onSurfaceVariant shrink-0">{selSummary.effortLabel}</span>
+                      <ChevronDown className="w-3.5 h-3.5 text-onSurfaceVariant shrink-0" />
+                    </button>
+                  </div>
+
+                  {sending ? (
+                    <button
+                      type="button"
+                      onClick={handleStopGenerating}
+                      className="w-9 h-9 rounded-full bg-error text-white flex items-center justify-center shrink-0 fl-pressable"
+                      title="停止生成"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!inputText.trim() && draftImages.length === 0 && !draftMistakeCtx}
+                      onClick={() => void handleSend()}
+                      className="w-9 h-9 rounded-full bg-primary text-onPrimary disabled:bg-[rgb(var(--fl-block-bg))] disabled:text-onSurfaceVariant flex items-center justify-center shrink-0 transition-colors fl-pressable"
+                      title="发送"
+                    >
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
               </div>
-
-              {sending ? (
-                <button
-                  type="button"
-                  onClick={handleStopGenerating}
-                  className="w-9 h-9 rounded-full bg-error text-white flex items-center justify-center shrink-0 fl-pressable"
-                  title="停止生成"
-                >
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!inputText.trim() && draftImages.length === 0 && !draftMistakeCtx}
-                  onClick={() => void handleSend()}
-                  className="w-9 h-9 rounded-full bg-primary text-onPrimary disabled:bg-[rgb(var(--fl-block-bg))] disabled:text-onSurfaceVariant flex items-center justify-center shrink-0 transition-colors fl-pressable"
-                  title="发送"
-                >
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              )}
             </div>
           </div>
         </div>
-      )}
+      </div>
 
       {geminiDrawer}
 

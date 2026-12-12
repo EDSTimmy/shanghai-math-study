@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isValidKpId, KNOWLEDGE_POINTS } from '../data/shanghaiTaxonomy';
+import { isAndroidApp } from '../utils/platform';
 
 export type AiMode = 'api' | 'deepseek' | 'antigravity' | 'clipboard';
 export type AiProviderId = 'api' | 'deepseek' | 'antigravity';
@@ -25,6 +26,16 @@ export interface MistakeAnalyzeSelection {
   effort: string;
 }
 
+export interface VariantAdaptConfig {
+  provider: MistakeProviderId;
+  model: string;
+  effort: string;
+  /** 生成变式后是否另起独立上下文重做并校验答案一致性 */
+  enableIndependentVerify: boolean;
+  /** Gemini API 通道是否启用云端 Python 沙盒代码验算 */
+  enableCodeExecution: boolean;
+}
+
 export interface AiSettings {
   mode: AiMode;
   apiKey: string;
@@ -43,6 +54,8 @@ export interface AiSettings {
   antigravityModelsCache?: AgyModelInfo[];
   lastMistakeSelection?: MistakeAnalyzeSelection;
   lastChatSelection?: UnifiedModelSelection;
+  /** 「组卷」板块 AI 同构变式改编专用模型与验算配置 */
+  variantConfig?: VariantAdaptConfig;
 }
 
 export function modelSupportsXHigh(model: string): boolean {
@@ -79,9 +92,16 @@ export function hasDeepSeekKey(settings: Pick<AiSettings, 'deepseekApiKey'>): bo
   return Boolean((settings.deepseekApiKey ?? '').trim());
 }
 
+export function isDesktopLocalAgySupported(): boolean {
+  return isTauriRuntime() && !isAndroidApp();
+}
+
 export function hasAntigravityConfig(
   settings: Pick<AiSettings, 'antigravityHost' | 'antigravityToken'>,
 ): boolean {
+  if (isDesktopLocalAgySupported()) {
+    return true;
+  }
   return Boolean((settings.antigravityHost ?? '').trim() && (settings.antigravityToken ?? '').trim());
 }
 
@@ -287,8 +307,10 @@ export function getProviderCatalog(
     },
     {
       id: 'antigravity',
-      label: 'Antigravity 电脑端',
-      subtitle: '家庭局域网免流量额度共享 · ACP 沙盒隔离',
+      label: isDesktopLocalAgySupported() ? 'Antigravity 本机服务' : 'Antigravity 电脑端',
+      subtitle: isDesktopLocalAgySupported()
+        ? '自动直连本机 ACP/MCP 沙盒服务 · 无需填写回环地址'
+        : '家庭局域网免流量额度共享 · ACP 沙盒隔离',
       configured: hasAntigravityConfig(settings),
       models: agyModels,
     },
@@ -417,6 +439,40 @@ export function normalizeSelection(
     provider: prov.id,
     model: model.id,
     effort: effort.id,
+  };
+}
+
+/**
+ * 解析「AI 同构变式改编」生效的模型与验算细节配置。
+ * 若用户尚未单独配置，则回退到最近一次错题解析选型或全局默认模型，避免桌面端与旧配置脱节。
+ */
+export function resolveVariantAdaptConfig(settings: AiSettings): VariantAdaptConfig {
+  const raw = settings.variantConfig;
+  const fallbackSel: Partial<MistakeAnalyzeSelection> = raw
+    ? { provider: raw.provider, model: raw.model, effort: raw.effort }
+    : settings.lastMistakeSelection
+      ? settings.lastMistakeSelection
+      : {
+          provider: settings.mode,
+          model:
+            settings.mode === 'deepseek'
+              ? normalizeDeepSeekModel(settings.deepseekModel)
+              : settings.model || 'gemini-4-hydrogen',
+          effort:
+            settings.mode === 'deepseek'
+              ? resolveDeepSeekReasoningEffort(
+                  settings.deepseekReasoningEffort,
+                  settings.deepseekThinking,
+                )
+              : settings.geminiThinkingLevel || 'high',
+        };
+  const norm = normalizeSelection(fallbackSel, settings, true);
+  return {
+    provider: norm.provider,
+    model: norm.model,
+    effort: norm.effort,
+    enableIndependentVerify: raw?.enableIndependentVerify ?? true,
+    enableCodeExecution: raw?.enableCodeExecution ?? Boolean(settings.enableCodeExecution ?? true),
   };
 }
 
@@ -913,12 +969,13 @@ export async function bridgeHttpCall<T = unknown>(
   timeoutSecs = 45,
 ): Promise<T> {
   if (!isTauriRuntime()) {
-    throw new Error('需要在客户端原生环境访问电脑端 Antigravity 局域网服务。');
+    throw new Error('需要在客户端原生环境访问 Antigravity ACP/MCP 服务。');
   }
+  const useAutoLocal = isDesktopLocalAgySupported();
   return invoke<T>('antigravity_bridge_request', {
     req: {
-      baseUrl: settings.antigravityHost || '',
-      token: settings.antigravityToken || '',
+      baseUrl: useAutoLocal ? 'local' : settings.antigravityHost || '',
+      token: useAutoLocal ? '' : settings.antigravityToken || '',
       method,
       path,
       body: body ?? null,
@@ -1031,6 +1088,21 @@ export const antigravityBridgeApi = {
       '/v1/mathstudy/chat/cancel',
       { sessionId },
       15,
+    ),
+  runPrompt: (
+    settings: Pick<AiSettings, 'antigravityHost' | 'antigravityToken'>,
+    payload: {
+      modelId: string;
+      promptText: string;
+      systemInstruction?: string;
+    },
+  ) =>
+    bridgeHttpCall<{ ok: boolean; text: string; modelId?: string; error?: string }>(
+      settings,
+      'POST',
+      '/v1/mathstudy/prompt',
+      payload,
+      300,
     ),
   syncMistakesDiff: (
     settings: Pick<AiSettings, 'antigravityHost' | 'antigravityToken'>,
@@ -1153,13 +1225,14 @@ export async function runChatTurnStream(params: {
     });
 
     try {
+      const useAutoLocal = isDesktopLocalAgySupported();
       const resp = await invoke<{ text: string; sessionId?: string }>(
         'antigravity_bridge_chat_stream',
         {
           req: {
             streamId,
-            baseUrl: settings.antigravityHost || '',
-            token: settings.antigravityToken || '',
+            baseUrl: useAutoLocal ? 'local' : settings.antigravityHost || '',
+            token: useAutoLocal ? '' : settings.antigravityToken || '',
             body: {
               sessionId: params.agySessionId || null,
               modelId,
@@ -1235,4 +1308,65 @@ export async function runChatTurnStream(params: {
     },
   });
   return { text: resp.text };
+}
+
+/**
+ * 按「AI 同构变式改编」专用配置调度对应提供商（Gemini / DeepSeek / Antigravity 本机服务）执行单轮结构化推理。
+ */
+export async function runVariantAdaptTask<T>(params: {
+  settings: AiSettings;
+  config: VariantAdaptConfig;
+  promptText: string;
+  systemInstruction?: string;
+}): Promise<GeminiCallResult<T>> {
+  const { settings, config, promptText, systemInstruction } = params;
+  if (config.provider === 'antigravity') {
+    const modelId = buildAgyModelId(
+      config.model,
+      config.effort,
+      settings.antigravityModelsCache,
+    );
+    const resp = await antigravityBridgeApi.runPrompt(settings, {
+      modelId,
+      promptText,
+      systemInstruction,
+    });
+    if (!resp.ok) {
+      throw new Error(resp.error || '本机 Antigravity ACP/MCP 服务推理失败');
+    }
+    const data = extractAndRepairJson<T>(resp.text, 'api');
+    return {
+      data,
+      codeLogs: [],
+      rawStatus: 'completed',
+      modelUsed: resp.modelId || modelId,
+      retryCount: 0,
+      codeExecutionUsed: false,
+    };
+  }
+
+  if (config.provider === 'deepseek') {
+    return runGeminiTask<T>({
+      settings,
+      promptText,
+      systemInstruction,
+      overrideModel: config.model,
+      deepseekReasoningEffort: resolveDeepSeekReasoningEffort(config.effort, true),
+      forceEngine: 'deepseek',
+      useCodeExecution: false,
+    });
+  }
+
+  return runGeminiTask<T>({
+    settings,
+    promptText,
+    systemInstruction,
+    overrideModel: config.model,
+    thinkingLevel: resolveEffectiveThinkingLevel(
+      config.model,
+      config.effort as GeminiThinkingLevel,
+    ),
+    useCodeExecution: Boolean(config.enableCodeExecution),
+    forceEngine: 'api',
+  });
 }

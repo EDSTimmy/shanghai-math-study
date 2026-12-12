@@ -19,6 +19,8 @@ import {
   ChevronDown,
   ListPlus,
   MessageSquarePlus,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import {
   ERROR_CAUSES,
@@ -189,8 +191,52 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
   const [clipboardPacket, setClipboardPacket] = useState<ClipboardTaskPacket | null>(null);
   const [reviewToast, setReviewToast] = useState('');
   const [editingMistake, setEditingMistake] = useState<MistakeRecord | null>(null);
+  const [editModalMounted, setEditModalMounted] = useState(false);
+  const [editModalVisible, setEditModalVisible] = useState(false);
+  const [cachedEditingMistake, setCachedEditingMistake] = useState<MistakeRecord | null>(null);
+
   const [pendingDeleteMistake, setPendingDeleteMistake] = useState<MistakeRecord | null>(null);
+  const [deleteModalMounted, setDeleteModalMounted] = useState(false);
+  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
+  const [cachedDeleteMistake, setCachedDeleteMistake] = useState<MistakeRecord | null>(null);
   const [deletingMistakeBusy, setDeletingMistakeBusy] = useState(false);
+  const [splitListCollapsed, setSplitListCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (editingMistake) {
+      setCachedEditingMistake(editingMistake);
+      setEditModalMounted(true);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setEditModalVisible(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setEditModalVisible(false);
+    const t = window.setTimeout(() => setEditModalMounted(false), 240);
+    return () => window.clearTimeout(t);
+  }, [editingMistake]);
+
+  useEffect(() => {
+    if (pendingDeleteMistake) {
+      setCachedDeleteMistake(pendingDeleteMistake);
+      setDeleteModalMounted(true);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setDeleteModalVisible(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setDeleteModalVisible(false);
+    const t = window.setTimeout(() => setDeleteModalMounted(false), 220);
+    return () => window.clearTimeout(t);
+  }, [pendingDeleteMistake]);
 
   const mistakeSelection = useMemo(
     () => normalizeSelection(aiSettings.lastMistakeSelection, aiSettings, true),
@@ -471,6 +517,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
     setNavDirection('push');
     setErrorMsg('');
     setQueueToast('');
+    setSplitListCollapsed(false);
     setViewLevel('composer');
   };
 
@@ -833,6 +880,30 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
         <div className="space-y-2">
           <div className="flex items-start justify-between gap-2.5">
             <div className="flex items-start gap-2 min-w-0 flex-1">
+              {isSplitLayout && (
+                <button
+                  type="button"
+                  onClick={() => setSplitListCollapsed((v) => !v)}
+                  className={`px-2.5 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1 shrink-0 fl-pressable transition-colors ${
+                    splitListCollapsed
+                      ? 'bg-primaryContainer text-onPrimaryContainer'
+                      : 'bg-[rgb(var(--fl-block-bg))] text-onSurfaceVariant hover:text-onSurface hover:bg-primaryContainer/50'
+                  }`}
+                  title={splitListCollapsed ? '展开左侧错题选择栏' : '折叠左侧错题选择栏，扩宽解析视野'}
+                >
+                  {splitListCollapsed ? (
+                    <>
+                      <PanelLeftOpen className="w-3.5 h-3.5" />
+                      <span>展开列表</span>
+                    </>
+                  ) : (
+                    <>
+                      <PanelLeftClose className="w-3.5 h-3.5" />
+                      <span className="hidden xl:inline">收起列表</span>
+                    </>
+                  )}
+                </button>
+              )}
               <span className="px-2 py-0.5 rounded-md bg-primaryContainer text-onPrimaryContainer text-[11px] font-mono font-bold shrink-0 mt-0.5">
                 {m.primaryKpId}
               </span>
@@ -1549,43 +1620,49 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
         </button>
       </div>
 
-      {/* 高级筛选折叠面板（点击「筛选」按钮才展开） */}
-      {filterOpen && (
-        <div className="fl-card p-3.5 space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-onSurface">筛选条件</span>
-            {hasActiveFilter && (
-              <button
-                type="button"
-                onClick={() => {
-                  setStatusFilter('all');
-                  setModuleFilter('ALL');
-                }}
-                className="text-[11px] text-primary font-semibold"
-              >
-                重置全部
-              </button>
+      {/* 高级筛选平滑折叠面板（消除硬切） */}
+      <div
+        className={`grid transition-[grid-template-rows,opacity] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          filterOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="overflow-hidden">
+          <div className="fl-card p-3.5 space-y-3 mb-0.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-onSurface">筛选条件</span>
+              {hasActiveFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter('all');
+                    setModuleFilter('ALL');
+                  }}
+                  className="text-[11px] text-primary font-semibold"
+                >
+                  重置全部
+                </button>
+              )}
+            </div>
+            <PrismSegmentedControl<MistakeStatusFilter>
+              compact
+              value={statusFilter}
+              onChange={setStatusFilter}
+              segments={[
+                { value: 'all', label: '全部' },
+                { value: 'due', label: '待复习' },
+                { value: 'mastered', label: '已掌握' },
+              ]}
+            />
+            {moduleTabItems.length > 1 && (
+              <PrismGroupTabs
+                items={moduleTabItems}
+                activeId={moduleFilter}
+                onSelect={setModuleFilter}
+              />
             )}
           </div>
-          <PrismSegmentedControl<MistakeStatusFilter>
-            compact
-            value={statusFilter}
-            onChange={setStatusFilter}
-            segments={[
-              { value: 'all', label: '全部' },
-              { value: 'due', label: '待复习' },
-              { value: 'mastered', label: '已掌握' },
-            ]}
-          />
-          {moduleTabItems.length > 1 && (
-            <PrismGroupTabs
-              items={moduleTabItems}
-              activeId={moduleFilter}
-              onSelect={setModuleFilter}
-            />
-          )}
         </div>
-      )}
+      </div>
 
       {/* 折叠时若存在生效筛选，显示精简提示条 */}
       {!filterOpen && hasActiveFilter && (
@@ -1712,7 +1789,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
             <ArrowLeft className="w-3.5 h-3.5" />
             知识点分类
           </button>
-          <div className="min-w-0 text-right">
+          <div className="min-w-0 text-right flex-1">
             <div className="text-xs font-bold truncate">
               {activeKpGroup.kpId} {activeKpGroup.kpName}
             </div>
@@ -1720,6 +1797,16 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
               掌握度 {activeKpGroup.masteryPct}% · 共 {activeKpGroup.totalCount} 道错题
             </div>
           </div>
+          {isSplitLayout && (
+            <button
+              type="button"
+              onClick={() => setSplitListCollapsed(true)}
+              className="p-1.5 rounded-full bg-[rgb(var(--fl-block-bg))] hover:bg-primaryContainer text-onSurfaceVariant hover:text-onPrimaryContainer shrink-0 fl-pressable"
+              title="折叠此错题选择栏"
+            >
+              <PanelLeftClose className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         {navHint && (
@@ -1754,23 +1841,42 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
   return (
     <div className="space-y-3.5">
       {isSplitLayout ? (
-        <div className="grid grid-cols-12 gap-4 items-start">
-          <div className="col-span-5 max-h-[78vh] overflow-y-auto pr-1">
-            {viewLevel === 'composer'
-              ? renderComposerSubpage()
-              : viewLevel === 'kp_detail' && activeKpGroup
-                ? renderKpSubmenu()
-                : renderKnowledgePointIndex()}
+        <div className="flex items-start min-w-0">
+          <div
+            aria-hidden={splitListCollapsed}
+            className={`shrink-0 max-h-[78vh] overflow-y-auto overflow-x-hidden transition-[width,opacity,margin] duration-280 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              splitListCollapsed
+                ? 'w-0 opacity-0 mr-0 pointer-events-none'
+                : 'w-[38%] min-w-[300px] max-w-[420px] opacity-100 mr-4 pr-1'
+            }`}
+          >
+            <div className="min-w-[290px]">
+              {viewLevel === 'composer'
+                ? renderComposerSubpage()
+                : viewLevel === 'kp_detail' && activeKpGroup
+                  ? renderKpSubmenu()
+                  : renderKnowledgePointIndex()}
+            </div>
           </div>
 
-          <div className="col-span-7 max-h-[78vh] overflow-y-auto pr-1">
+          <div className="flex-1 min-w-0 max-h-[78vh] overflow-y-auto pr-1">
             {activeMistake ? (
               <PrismSubpageView viewKey={`detail_${activeMistake.id}`} direction="push">
                 {renderMistakeDetailCard(activeMistake, false)}
               </PrismSubpageView>
             ) : (
-              <div className="fl-card p-8 text-center text-xs text-onSurfaceVariant">
-                点击左侧知识点查看错题解析，或点「+ 录错题」新增错题。
+              <div className="fl-card p-8 text-center space-y-3 text-xs text-onSurfaceVariant">
+                <div>点击左侧知识点查看错题解析，或点「+ 录错题」新增错题。</div>
+                {splitListCollapsed && (
+                  <button
+                    type="button"
+                    onClick={() => setSplitListCollapsed(false)}
+                    className="px-3.5 py-1.5 rounded-full bg-primaryContainer text-onPrimaryContainer font-semibold inline-flex items-center gap-1.5 fl-pressable"
+                  >
+                    <PanelLeftOpen className="w-3.5 h-3.5" />
+                    展开错题列表
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1791,186 +1897,213 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
         </div>
       )}
 
-      {/* 错题编辑与配图/矢量渲染弹窗（Portal 挂载至 body 顶层，彻底防底栏遮挡） */}
-      {editingMistake &&
+      {/* 错题编辑与配图/矢量渲染弹窗（两阶段弹簧进退场 + Portal 挂载至 body 顶层） */}
+      {editModalMounted &&
+        (editingMistake ?? cachedEditingMistake) &&
         typeof document !== 'undefined' &&
-        createPortal(
-          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/65 p-3 sm:p-5">
-            <div className="w-full max-w-4xl rounded-[28px] bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/60 p-5 space-y-4 max-h-[92vh] overflow-y-auto shadow-2xl">
-            <h3 className="text-base font-bold">编辑错题与图解</h3>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="text-xs text-onSurfaceVariant">考察知识点</label>
-                <div className="mt-1">
-                  <FlSelect
-                    searchable
-                    value={editingMistake.primaryKpId}
-                    onChange={(val) => setEditingMistake({ ...editingMistake, primaryKpId: val })}
-                    options={KNOWLEDGE_POINTS.map((kp) => ({
-                      value: kp.id,
-                      label: `${kp.id} ${kp.name}`,
-                    }))}
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="text-xs text-onSurfaceVariant">错因归类</label>
-                <div className="mt-1">
-                  <FlSelect
-                    value={editingMistake.errorCause}
-                    onChange={(val) =>
-                      setEditingMistake({ ...editingMistake, errorCause: val as ErrorCauseType })
-                    }
-                    options={(Object.keys(ERROR_CAUSES) as ErrorCauseType[]).map((c) => ({
-                      value: c,
-                      label: ERROR_CAUSES[c].label,
-                    }))}
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div>
-              <label className="text-xs text-onSurfaceVariant">题干内容</label>
-              <textarea
-                rows={3}
-                value={editingMistake.stemLatex}
-                onChange={(e) => setEditingMistake({ ...editingMistake, stemLatex: e.target.value })}
-                className="mt-1 w-full rounded-2xl bg-surfaceContainerLowest p-3 text-xs font-mono border border-outlineVariant/60"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs font-medium text-primary block mb-1.5">
-                配图与矢量图解编辑
-              </label>
-              <FigureDiagramEditor
-                stemLatex={editingMistake.stemLatex}
-                aiSettings={aiSettings}
-                figures={editingFigures}
-                diagram={editingMistake.diagram}
-                onChangeFigures={(next) => {
-                  const urls = next.map((f) => f.dataUrl).filter(Boolean) as string[];
-                  setEditingMistake({
-                    ...editingMistake,
-                    rawImageDataUrl: urls[0],
-                    rawImageDataUrls: urls.length > 0 ? urls : undefined,
-                  });
-                }}
-                onChangeDiagram={(next) => setEditingMistake({ ...editingMistake, diagram: next })}
-              />
-            </div>
-
-            <div>
-              <label className="text-xs text-onSurfaceVariant">规范解析</label>
-              <textarea
-                rows={4}
-                value={editingMistake.shanghaiSolutionMd}
-                onChange={(e) =>
-                  setEditingMistake({ ...editingMistake, shanghaiSolutionMd: e.target.value })
-                }
-                className="mt-1 w-full rounded-2xl bg-surfaceContainerLowest p-3 text-xs font-mono border border-outlineVariant/60"
-              />
-            </div>
-
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setEditingMistake(null)}
-                className="px-4 py-2 rounded-full bg-[rgb(var(--fl-block-bg))] text-sm"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  await onUpdateMistake(editingMistake);
-                  setEditingMistake(null);
-                }}
-                className="px-5 py-2 rounded-full bg-primary text-onPrimary text-sm font-semibold inline-flex items-center gap-1.5 fl-pressable"
-              >
-                <Save className="w-4 h-4" /> 保存错题
-              </button>
-            </div>
-          </div>
-        </div>,
-          document.body,
-        )}
-
-      {pendingDeleteMistake &&
-        createPortal(
-          <div
-            className="fixed inset-0 z-[130] bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
-            onClick={() => {
-              if (!deletingMistakeBusy) setPendingDeleteMistake(null);
-            }}
-          >
+        (() => {
+          const curEdit = editingMistake ?? cachedEditingMistake!;
+          return createPortal(
             <div
-              className="w-full max-w-md rounded-3xl bg-surfaceContainerHigh border border-outlineVariant/50 shadow-2xl p-5 space-y-4"
-              onClick={(e) => e.stopPropagation()}
+              onClick={() => setEditingMistake(null)}
+              className={`fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-0 sm:p-5 transition-colors duration-240 ease-out ${
+                editModalVisible ? 'bg-black/60' : 'bg-black/0 pointer-events-none'
+              }`}
             >
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-errorContainer text-onErrorContainer flex items-center justify-center shrink-0">
-                  <Trash2 className="w-5 h-5" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <h3 className="text-base font-bold text-onSurface">确认删除这道错题？</h3>
-                  <p className="text-xs text-onSurfaceVariant mt-1 leading-relaxed">
-                    删除后本机将无法恢复；若已配对电脑端局域网桥接，下次连接自动同步时另一端也会同步移除该错题。
-                  </p>
-                </div>
-              </div>
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`w-full sm:max-w-4xl rounded-t-[28px] sm:rounded-[28px] bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/60 p-5 safe-pb space-y-4 max-h-[92vh] overflow-y-auto shadow-2xl transform-gpu transition-[transform,opacity] duration-280 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  editModalVisible
+                    ? 'translate-y-0 sm:scale-100 opacity-100'
+                    : 'translate-y-full sm:translate-y-4 sm:scale-95 opacity-0'
+                }`}
+              >
+                <div className="sm:hidden w-10 h-1 rounded-full bg-outlineVariant/70 mx-auto -mt-1 mb-1" />
+                <h3 className="text-base font-bold">编辑错题与图解</h3>
 
-              <div className="rounded-2xl bg-[rgb(var(--fl-block-bg))] px-3.5 py-2.5 space-y-1">
-                <div className="text-[11px] font-semibold text-primary truncate">
-                  {pendingDeleteMistake.primaryKpId} ·{' '}
-                  {KP_MAP[pendingDeleteMistake.primaryKpId]?.name || pendingDeleteMistake.title}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-xs text-onSurfaceVariant">考察知识点</label>
+                    <div className="mt-1">
+                      <FlSelect
+                        searchable
+                        value={curEdit.primaryKpId}
+                        onChange={(val) => setEditingMistake({ ...curEdit, primaryKpId: val })}
+                        options={KNOWLEDGE_POINTS.map((kp) => ({
+                          value: kp.id,
+                          label: `${kp.id} ${kp.name}`,
+                        }))}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-xs text-onSurfaceVariant">错因归类</label>
+                    <div className="mt-1">
+                      <FlSelect
+                        value={curEdit.errorCause}
+                        onChange={(val) =>
+                          setEditingMistake({ ...curEdit, errorCause: val as ErrorCauseType })
+                        }
+                        options={(Object.keys(ERROR_CAUSES) as ErrorCauseType[]).map((c) => ({
+                          value: c,
+                          label: ERROR_CAUSES[c].label,
+                        }))}
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div className="text-xs text-onSurfaceVariant line-clamp-2 break-words">
-                  {extractStemPreview(pendingDeleteMistake.stemLatex, 100) || pendingDeleteMistake.title}
-                </div>
-              </div>
 
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={deletingMistakeBusy}
-                  onClick={() => setPendingDeleteMistake(null)}
-                  className="px-4 py-2 rounded-full bg-[rgb(var(--fl-block-bg))] text-onSurface text-xs font-semibold fl-pressable disabled:opacity-50"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={deletingMistakeBusy}
-                  onClick={async () => {
-                    const targetId = pendingDeleteMistake.id;
-                    setDeletingMistakeBusy(true);
-                    try {
-                      await onDeleteMistake(targetId);
-                      setPendingDeleteMistake(null);
-                      if (!isSplitLayout) {
-                        backToKpSubmenu();
-                      }
-                    } finally {
-                      setDeletingMistakeBusy(false);
+                <div>
+                  <label className="text-xs text-onSurfaceVariant">题干内容</label>
+                  <textarea
+                    rows={3}
+                    value={curEdit.stemLatex}
+                    onChange={(e) => setEditingMistake({ ...curEdit, stemLatex: e.target.value })}
+                    className="mt-1 w-full rounded-2xl bg-surfaceContainerLowest p-3 text-xs font-mono border border-outlineVariant/60"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-medium text-primary block mb-1.5">
+                    配图与矢量图解编辑
+                  </label>
+                  <FigureDiagramEditor
+                    stemLatex={curEdit.stemLatex}
+                    aiSettings={aiSettings}
+                    figures={editingFigures}
+                    diagram={curEdit.diagram}
+                    onChangeFigures={(next) => {
+                      const urls = next.map((f) => f.dataUrl).filter(Boolean) as string[];
+                      setEditingMistake({
+                        ...curEdit,
+                        rawImageDataUrl: urls[0],
+                        rawImageDataUrls: urls.length > 0 ? urls : undefined,
+                      });
+                    }}
+                    onChangeDiagram={(next) => setEditingMistake({ ...curEdit, diagram: next })}
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs text-onSurfaceVariant">规范解析</label>
+                  <textarea
+                    rows={4}
+                    value={curEdit.shanghaiSolutionMd}
+                    onChange={(e) =>
+                      setEditingMistake({ ...curEdit, shanghaiSolutionMd: e.target.value })
                     }
-                  }}
-                  className="px-4 py-2 rounded-full bg-error text-white text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable disabled:opacity-50"
-                >
-                  {deletingMistakeBusy ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Trash2 className="w-3.5 h-3.5" />
-                  )}
-                  确认删除
-                </button>
+                    className="mt-1 w-full rounded-2xl bg-surfaceContainerLowest p-3 text-xs font-mono border border-outlineVariant/60"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingMistake(null)}
+                    className="px-4 py-2 rounded-full bg-[rgb(var(--fl-block-bg))] text-sm fl-pressable"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!editingMistake) return;
+                      await onUpdateMistake(editingMistake);
+                      setEditingMistake(null);
+                    }}
+                    className="px-5 py-2 rounded-full bg-primary text-onPrimary text-sm font-semibold inline-flex items-center gap-1.5 fl-pressable"
+                  >
+                    <Save className="w-4 h-4" /> 保存错题
+                  </button>
+                </div>
               </div>
-            </div>
-          </div>,
-          document.body,
-        )}
+            </div>,
+            document.body,
+          );
+        })()}
+
+      {deleteModalMounted &&
+        (pendingDeleteMistake ?? cachedDeleteMistake) &&
+        typeof document !== 'undefined' &&
+        (() => {
+          const curDel = pendingDeleteMistake ?? cachedDeleteMistake!;
+          return createPortal(
+            <div
+              className={`fixed inset-0 z-[130] flex items-center justify-center p-4 transition-colors duration-220 ease-out ${
+                deleteModalVisible ? 'bg-black/60' : 'bg-black/0 pointer-events-none'
+              }`}
+              onClick={() => {
+                if (!deletingMistakeBusy) setPendingDeleteMistake(null);
+              }}
+            >
+              <div
+                className={`w-full max-w-md rounded-3xl bg-surfaceContainerHigh border border-outlineVariant/50 shadow-2xl p-5 space-y-4 transform-gpu transition-[transform,opacity] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  deleteModalVisible ? 'scale-100 opacity-100 translate-y-0' : 'scale-95 opacity-0 translate-y-3'
+                }`}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-errorContainer text-onErrorContainer flex items-center justify-center shrink-0">
+                    <Trash2 className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-base font-bold text-onSurface">确认删除这道错题？</h3>
+                    <p className="text-xs text-onSurfaceVariant mt-1 leading-relaxed">
+                      删除后本机将无法恢复；若已配对电脑端局域网桥接，下次连接自动同步时另一端也会同步移除该错题。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-[rgb(var(--fl-block-bg))] px-3.5 py-2.5 space-y-1">
+                  <div className="text-[11px] font-semibold text-primary truncate">
+                    {curDel.primaryKpId} ·{' '}
+                    {KP_MAP[curDel.primaryKpId]?.name || curDel.title}
+                  </div>
+                  <div className="text-xs text-onSurfaceVariant line-clamp-2 break-words">
+                    {extractStemPreview(curDel.stemLatex, 100) || curDel.title}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={deletingMistakeBusy}
+                    onClick={() => setPendingDeleteMistake(null)}
+                    className="px-4 py-2 rounded-full bg-[rgb(var(--fl-block-bg))] text-onSurface text-xs font-semibold fl-pressable disabled:opacity-50"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingMistakeBusy}
+                    onClick={async () => {
+                      const targetId = curDel.id;
+                      setDeletingMistakeBusy(true);
+                      try {
+                        await onDeleteMistake(targetId);
+                        setPendingDeleteMistake(null);
+                        if (!isSplitLayout) {
+                          backToKpSubmenu();
+                        }
+                      } finally {
+                        setDeletingMistakeBusy(false);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-full bg-error text-white text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable disabled:opacity-50"
+                  >
+                    {deletingMistakeBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                    确认删除
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          );
+        })()}
 
       <ClipboardBridgeSheet
         open={Boolean(clipboardPacket)}

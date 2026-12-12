@@ -87,7 +87,26 @@ export function AnalysisQueueBar({
   onNavigateTab,
 }: AnalysisQueueBarProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerMounted, setDrawerMounted] = useState(false);
+  const [drawerVisible, setDrawerVisible] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (drawerOpen) {
+      setDrawerMounted(true);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setDrawerVisible(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setDrawerVisible(false);
+    const t = window.setTimeout(() => setDrawerMounted(false), 260);
+    return () => window.clearTimeout(t);
+  }, [drawerOpen]);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const hoverIdxRef = useRef<number | null>(null);
@@ -524,16 +543,26 @@ export function AnalysisQueueBar({
   };
 
   const drawerModal =
-    drawerOpen && typeof document !== 'undefined'
+    drawerMounted && typeof document !== 'undefined'
       ? createPortal(
           <div
-            className="fixed inset-0 z-[95] flex items-end sm:items-center justify-center bg-black/50 animate-fade-in"
+            className={`fixed inset-0 z-[95] flex items-end sm:items-center justify-center transition-colors duration-240 ease-out ${
+              drawerVisible ? 'bg-black/55' : 'bg-black/0 pointer-events-none'
+            }`}
             onClick={() => setDrawerOpen(false)}
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="w-full sm:max-w-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[86vh] flex flex-col overflow-hidden"
+              className={`w-full sm:max-w-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[86vh] flex flex-col overflow-hidden safe-pb transform-gpu will-change-transform transition-[transform,opacity] duration-280 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                drawerVisible
+                  ? 'translate-y-0 sm:scale-100 opacity-100'
+                  : 'translate-y-full sm:translate-y-4 sm:scale-95 opacity-0'
+              }`}
             >
+              {/* 移动端底部抽屉拖拽把手 */}
+              <div className="sm:hidden pt-2.5 bg-white dark:bg-slate-900 flex justify-center">
+                <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700" />
+              </div>
               {/* Header */}
               <div className="px-4 sm:px-5 pt-4 pb-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
                 <div>

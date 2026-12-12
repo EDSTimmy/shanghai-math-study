@@ -440,21 +440,13 @@ const MathDiagram2DInner: React.FC<MathDiagram2DProps> = ({ spec, height = 270 }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [spec.curves, xMin, xMax, yMin, yMax]);
 
-  const gridTicksX = useMemo(() => {
-    const step = niceStep((xMax - xMin) / 6);
-    const ticks: number[] = [];
-    const start = Math.ceil(xMin / step) * step;
-    for (let v = start; v <= xMax; v += step) ticks.push(Number(v.toFixed(2)));
-    return ticks;
-  }, [xMin, xMax]);
-
-  const gridTicksY = useMemo(() => {
-    const step = niceStep((yMax - yMin) / 5);
-    const ticks: number[] = [];
-    const start = Math.ceil(yMin / step) * step;
-    for (let v = start; v <= yMax; v += step) ticks.push(Number(v.toFixed(2)));
-    return ticks;
-  }, [yMin, yMax]);
+  const { gridTicksX, gridTicksY } = useMemo(() => {
+    const unifiedStep = equalAspect ? computeAxisGridStep(pxPerUnitX, 22) : undefined;
+    return {
+      gridTicksX: computeAxisGridTicks(xMin, xMax, pxPerUnitX, unifiedStep, 22),
+      gridTicksY: computeAxisGridTicks(yMin, yMax, pxPerUnitY, unifiedStep, 22),
+    };
+  }, [xMin, xMax, yMin, yMax, pxPerUnitX, pxPerUnitY, equalAspect]);
 
   const originX = toPxX(0);
   const originY = toPxY(0);
@@ -529,49 +521,53 @@ const MathDiagram2DInner: React.FC<MathDiagram2DProps> = ({ spec, height = 270 }
           </clipPath>
         </defs>
 
-        {/* 网格 */}
-        {gridTicksX.map((tx) => (
-          <g key={`gx-${tx}`}>
+        {/* 网格（含奇/偶数完整整数轴与缩放自适应次网格） */}
+        {gridTicksX.map((tk) => (
+          <g key={`gx-${tk.value}`}>
             <line
-              x1={toPxX(tx)}
+              x1={toPxX(tk.value)}
               y1={pad}
-              x2={toPxX(tx)}
+              x2={toPxX(tk.value)}
               y2={pad + plotH}
               stroke="currentColor"
-              strokeOpacity={0.08}
+              strokeOpacity={tk.major ? 0.11 : 0.06}
               strokeWidth={1}
             />
-            <text
-              x={toPxX(tx)}
-              y={height - 8}
-              textAnchor="middle"
-              fontSize={9.5}
-              fill="#64748b"
-            >
-              {tx}
-            </text>
+            {tk.major && (
+              <text
+                x={toPxX(tk.value)}
+                y={height - 8}
+                textAnchor="middle"
+                fontSize={9}
+                fill="#64748b"
+              >
+                {tk.value}
+              </text>
+            )}
           </g>
         ))}
-        {gridTicksY.map((ty) => (
-          <g key={`gy-${ty}`}>
+        {gridTicksY.map((tk) => (
+          <g key={`gy-${tk.value}`}>
             <line
               x1={pad}
-              y1={toPxY(ty)}
+              y1={toPxY(tk.value)}
               x2={pad + plotW}
-              y2={toPxY(ty)}
+              y2={toPxY(tk.value)}
               stroke="currentColor"
-              strokeOpacity={0.08}
+              strokeOpacity={tk.major ? 0.11 : 0.06}
               strokeWidth={1}
             />
-            <text
-              x={pad - 5}
-              y={toPxY(ty) + 3}
-              textAnchor="end"
-              fontSize={9.5}
-              fill="#64748b"
-            >
-              {ty}
-            </text>
+            {tk.major && (
+              <text
+                x={pad - 5}
+                y={toPxY(tk.value) + 3}
+                textAnchor="end"
+                fontSize={9}
+                fill="#64748b"
+              >
+                {tk.value}
+              </text>
+            )}
           </g>
         ))}
 
@@ -671,10 +667,61 @@ const MathDiagram2DInner: React.FC<MathDiagram2DProps> = ({ spec, height = 270 }
 
 export const MathDiagram2D = React.memo(MathDiagram2DInner);
 
+export interface AxisGridTick {
+  value: number;
+  major: boolean;
+}
+
+export function computeAxisGridStep(pxPerUnit: number, minLabelPx = 22): number {
+  const safePx = Math.max(1e-4, pxPerUnit);
+  return niceStep(minLabelPx / safePx);
+}
+
+/**
+ * 基于实际像素密度计算坐标轴主/次网格线与刻度：
+ * - 常规区间（如 [-7, 7]）直接给出 step=1，完整显示 x=奇数 与偶数全部网格线及刻度；
+ * - 缩放到极远区间主步长升为 2 时，自动补齐半步长次网格线（仍保留 x=奇数 网格线）避免视觉断层。
+ */
+export function computeAxisGridTicks(
+  min: number,
+  max: number,
+  pxPerUnit: number,
+  forcedMajorStep?: number,
+  minLabelPx = 22,
+): AxisGridTick[] {
+  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return [];
+  const majorStep = forcedMajorStep ?? computeAxisGridStep(pxPerUnit, minLabelPx);
+  const pow10 = Math.pow(10, Math.floor(Math.log10(Math.max(majorStep, 1e-6))));
+  const mantissa = Math.round(majorStep / pow10);
+  const hasMinor = mantissa === 2 && (majorStep / 2) * pxPerUnit >= 10;
+  const step = hasMinor ? majorStep / 2 : majorStep;
+
+  const startIdx = Math.ceil(min / step - 1e-9);
+  const endIdx = Math.floor(max / step + 1e-9);
+  const ticks: AxisGridTick[] = [];
+  if (endIdx - startIdx > 240) {
+    const mStart = Math.ceil(min / majorStep - 1e-9);
+    const mEnd = Math.floor(max / majorStep + 1e-9);
+    for (let i = mStart; i <= mEnd; i++) {
+      const raw = i * majorStep;
+      ticks.push({ value: Math.abs(raw) < 1e-9 ? 0 : Number(raw.toFixed(4)), major: true });
+    }
+    return ticks;
+  }
+
+  for (let i = startIdx; i <= endIdx; i++) {
+    const raw = i * step;
+    const val = Math.abs(raw) < 1e-9 ? 0 : Number(raw.toFixed(4));
+    const isMajor = !hasMinor || i % 2 === 0;
+    ticks.push({ value: val, major: isMajor });
+  }
+  return ticks;
+}
+
 function niceStep(raw: number): number {
   const pow10 = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-6))));
   const f = raw / pow10;
-  if (f <= 1.2) return pow10;
+  if (f <= 1.25) return pow10;
   if (f <= 2.5) return 2 * pow10;
   if (f <= 5) return 5 * pow10;
   return 10 * pow10;

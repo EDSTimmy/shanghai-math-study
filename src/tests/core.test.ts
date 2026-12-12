@@ -37,6 +37,7 @@ import {
   normalizeKpId,
   resolveDeepSeekReasoningEffort,
   resolveEffectiveThinkingLevel,
+  resolveVariantAdaptConfig,
 } from '../services/llmService';
 import {
   AnalysisQueueJob,
@@ -62,6 +63,8 @@ import {
 } from '../components/MathContent';
 import {
   compilePlotExpr,
+  computeAxisGridStep,
+  computeAxisGridTicks,
   computeEqualAspectBounds,
   normalizePlotExpr,
 } from '../components/MathDiagram2D';
@@ -1003,5 +1006,93 @@ describe('双端自动合并同步（SVG 覆盖、FSRS 解耦、删除墓碑传�
     expect(isLoopbackBridgeHost('http://127.0.0.1:18765')).toBe(true);
     expect(isLoopbackBridgeHost('http://localhost:18765')).toBe(true);
     expect(isLoopbackBridgeHost('http://192.168.1.12:18765')).toBe(false);
+  });
+});
+
+describe('2D SVG 奇数坐标轴网格修复与变式改编独立配置校验', () => {
+  it('computeAxisGridTicks 在常规等比视窗中完整显示 x=奇数 与偶数全部主刻度与网格线', () => {
+    const bounds = computeEqualAspectBounds({
+      xRange: [-6, 6],
+      yRange: [-4, 4],
+      plotW: 404,
+      plotH: 214,
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+      equalAspect: true,
+    });
+    const unifiedStep = computeAxisGridStep(bounds.pxPerUnitX, 22);
+    expect(unifiedStep).toBe(1);
+
+    const xTicks = computeAxisGridTicks(bounds.xMin, bounds.xMax, bounds.pxPerUnitX, unifiedStep, 22);
+    const xValues = xTicks.map((t) => t.value);
+    for (const odd of [-7, -5, -3, -1, 1, 3, 5, 7]) {
+      expect(xValues).toContain(odd);
+    }
+    expect(xTicks.every((t) => t.major)).toBe(true);
+
+    // 当大幅缩放到主步长为 2 时，仍应自动补齐 x=奇数 次网格线防止视觉断层
+    const zoomedOut = computeEqualAspectBounds({
+      xRange: [-12, 12],
+      yRange: [-8, 8],
+      plotW: 404,
+      plotH: 214,
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+      equalAspect: true,
+    });
+    const outStep = computeAxisGridStep(zoomedOut.pxPerUnitX, 22);
+    expect(outStep).toBe(2);
+    const outTicks = computeAxisGridTicks(
+      zoomedOut.xMin,
+      zoomedOut.xMax,
+      zoomedOut.pxPerUnitX,
+      outStep,
+      22,
+    );
+    const oddTick = outTicks.find((t) => t.value === 1);
+    const evenTick = outTicks.find((t) => t.value === 2);
+    expect(oddTick).toBeDefined();
+    expect(oddTick?.major).toBe(false);
+    expect(evenTick?.major).toBe(true);
+  });
+
+  it('resolveVariantAdaptConfig 支持独立配置多通道模型、思考强度与双重验算开关并兼容旧配置', () => {
+    const defCfg = resolveVariantAdaptConfig(DEFAULT_APP_SETTINGS.ai);
+    expect(defCfg.provider).toBe('api');
+    expect(defCfg.model).toBe('gemini-4-hydrogen');
+    expect(defCfg.effort).toBe('high');
+    expect(defCfg.enableIndependentVerify).toBe(true);
+    expect(defCfg.enableCodeExecution).toBe(true);
+
+    const customDeepSeek = resolveVariantAdaptConfig({
+      ...DEFAULT_APP_SETTINGS.ai,
+      variantConfig: {
+        provider: 'deepseek',
+        model: 'deepseek-v4-pro',
+        effort: 'max',
+        enableIndependentVerify: false,
+        enableCodeExecution: false,
+      },
+    });
+    expect(customDeepSeek.provider).toBe('deepseek');
+    expect(customDeepSeek.model).toBe('deepseek-v4-pro');
+    expect(customDeepSeek.effort).toBe('max');
+    expect(customDeepSeek.enableIndependentVerify).toBe(false);
+
+    // 兼容不含 variantConfig 的旧快照：自动回退至最近错题解析选型
+    const legacy = resolveVariantAdaptConfig({
+      ...DEFAULT_APP_SETTINGS.ai,
+      variantConfig: undefined,
+      lastMistakeSelection: {
+        provider: 'antigravity',
+        model: 'claude-sonnet-5-5',
+        effort: 'high',
+      },
+    });
+    expect(legacy.provider).toBe('antigravity');
+    expect(legacy.model).toBe('claude-sonnet-5-5');
+    expect(legacy.effort).toBe('high');
   });
 });

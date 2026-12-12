@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Wand2,
   Sparkles,
@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   Loader2,
   RefreshCw,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   ERROR_CAUSES,
@@ -31,7 +32,9 @@ import {
   ClipboardTaskPacket,
   extractAndRepairJson,
   formatErrorMessage,
-  runGeminiTask,
+  formatSelectionSummary,
+  resolveVariantAdaptConfig,
+  runVariantAdaptTask,
 } from '../services/llmService';
 import { verifyEquationHint } from '../services/mathVerifier';
 import { MathContent } from '../components/MathContent';
@@ -50,6 +53,7 @@ interface PracticePageProps {
   mistakes: MistakeRecord[];
   practiceSets: PracticeSetRecord[];
   onSavePracticeSet: (ps: PracticeSetRecord) => Promise<void>;
+  onOpenSettings?: () => void;
 }
 
 interface VariantGenPayload {
@@ -75,7 +79,10 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
   mistakes,
   practiceSets,
   onSavePracticeSet,
+  onOpenSettings,
 }) => {
+  const variantCfg = useMemo(() => resolveVariantAdaptConfig(aiSettings), [aiSettings]);
+  const variantSummary = useMemo(() => formatSelectionSummary(variantCfg), [variantCfg]);
   const [totalCount, setTotalCount] = useState(8);
   const [includeChallenge, setIncludeChallenge] = useState(true);
   const [preferUnpracticed, setPreferUnpracticed] = useState(true);
@@ -187,51 +194,66 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
       errorFocus,
     );
 
-    if (aiSettings.mode === 'clipboard') {
+    if (variantCfg.provider === 'clipboard') {
       setClipboardTargetOrder(item.order);
       setClipboardPacket({
         title: `第 ${item.order} 题 · 生成同构变式`,
         promptText: genPrompt,
-        attachmentHint: '纯文本任务：直接复制发给网页版 Gemini 即可，无需附图。',
+        attachmentHint: '纯文本任务：直接复制发给 AI 即可，无需附图。',
       });
       return;
     }
 
     setAdaptingOrder(item.order);
     try {
-      setAdaptMsg(`第 ${item.order} 题 [1/2] 正在生成同构变式题...`);
-      const { data: genData } = await runGeminiTask<VariantGenPayload>({
+      const totalSteps = variantCfg.enableIndependentVerify ? 2 : 1;
+      setAdaptMsg(
+        `第 ${item.order} 题 [1/${totalSteps}] 正在调用 ${variantSummary.fullText} 生成同构变式题...`,
+      );
+      const { data: genData } = await runVariantAdaptTask<VariantGenPayload>({
         settings: aiSettings,
+        config: variantCfg,
         promptText: genPrompt,
         systemInstruction: SHANGHAI_EXAM_NORMS,
-        useCodeExecution: true,
-      });
-
-      setAdaptMsg(`第 ${item.order} 题 [2/2] 启动独立上下文重做与 SymPy/端侧双重验算...`);
-      const verifyPrompt = buildVariantVerifyPrompt(
-        genData.variant_stem_latex,
-        genData.final_answer,
-      );
-      const { data: verifyData } = await runGeminiTask<VariantVerifyPayload>({
-        settings: aiSettings,
-        promptText: verifyPrompt,
-        useCodeExecution: true,
       });
 
       const localCheck = verifyEquationHint(genData.math_check_expr);
-      const passed =
-        verifyData.is_well_posed &&
-        verifyData.matches_claimed &&
-        localCheck.status !== 'mismatch';
+      if (variantCfg.enableIndependentVerify) {
+        setAdaptMsg(
+          `第 ${item.order} 题 [2/2] 启动独立上下文重做（${variantSummary.modelLabel}）与端侧双重验算...`,
+        );
+        const verifyPrompt = buildVariantVerifyPrompt(
+          genData.variant_stem_latex,
+          genData.final_answer,
+        );
+        const { data: verifyData } = await runVariantAdaptTask<VariantVerifyPayload>({
+          settings: aiSettings,
+          config: variantCfg,
+          promptText: verifyPrompt,
+        });
 
-      await applyVariantToSet(
-        item.order,
-        genData,
-        passed ? 'verified' : 'unverified',
-        passed
-          ? `独立重做答案一致 (${verifyData.independent_answer})；${localCheck.detail}`
-          : `核验发现疑问：${verifyData.issues || localCheck.detail}`,
-      );
+        const passed =
+          verifyData.is_well_posed &&
+          verifyData.matches_claimed &&
+          localCheck.status !== 'mismatch';
+
+        await applyVariantToSet(
+          item.order,
+          genData,
+          passed ? 'verified' : 'unverified',
+          passed
+            ? `独立重做答案一致 (${verifyData.independent_answer})；${localCheck.detail}`
+            : `核验发现疑问：${verifyData.issues || localCheck.detail}`,
+        );
+      } else {
+        const passed = localCheck.status === 'verified';
+        await applyVariantToSet(
+          item.order,
+          genData,
+          passed ? 'verified' : 'pending',
+          `已按设置跳过独立重做（${variantSummary.fullText}）；${localCheck.detail}`,
+        );
+      }
       setAdaptMsg('');
     } catch (err) {
       setAdaptMsg('');
@@ -263,13 +285,26 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
               采用「20% FSRS 抗遗忘 + 50% ZPD 费雪信息量最大题 + 20% 跨模块交错 + 10% 压轴」四段科学配比。
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleGeneratePaper}
-            className="px-5 py-2.5 rounded-full bg-primary text-onPrimary text-sm font-semibold inline-flex items-center gap-2 fl-pressable"
-          >
-            <Sparkles className="w-4 h-4" /> 生成科学练习卷
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="px-3.5 py-2 rounded-full bg-[rgb(var(--fl-block-bg))] hover:bg-primaryContainer text-xs font-semibold text-onSurface inline-flex items-center gap-1.5 fl-pressable"
+                title="前往「设置」调整 AI 同构变式改编所使用的模型与验算策略"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-primary" />
+                <span>变式模型：{variantSummary.fullText}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleGeneratePaper}
+              className="px-5 py-2.5 rounded-full bg-primary text-onPrimary text-sm font-semibold inline-flex items-center gap-2 fl-pressable"
+            >
+              <Sparkles className="w-4 h-4" /> 生成科学练习卷
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">

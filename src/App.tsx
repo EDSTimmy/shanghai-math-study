@@ -218,6 +218,31 @@ export function App() {
     applyMaterialYouTheme(snapshot.settings.theme);
   }, [snapshot.settings.theme]);
 
+  useEffect(() => {
+    if (isAndroid || !isTauriRuntime() || loading) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const meta = await antigravityBridgeApi.fetchMeta(snapshotRef.current.settings.ai);
+        if (cancelled) return;
+        const models = Array.isArray(meta.availableModels) ? meta.availableModels : [];
+        if (models.length > 0) {
+          const prevLen = snapshotRef.current.settings.ai.antigravityModelsCache?.length ?? 0;
+          if (prevLen !== models.length) {
+            void handleUpdateAiSettings({ antigravityModelsCache: models });
+          }
+        }
+      } catch {
+        // 本机服务未启动或暂不可达时静默忽略，实际调用时由后端自动唤醒
+      }
+    }, 600);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAndroid, loading]);
+
   const profile = useMemo(
     () => buildScientificProfile(snapshot.kpStates, snapshot.mistakes),
     [snapshot.kpStates, snapshot.mistakes],
@@ -1317,6 +1342,7 @@ export function App() {
         mistakes={snapshot.mistakes}
         practiceSets={snapshot.practiceSets}
         onSavePracticeSet={handleSavePracticeSet}
+        onOpenSettings={() => setTab('settings')}
       />
     ),
     [
@@ -1419,45 +1445,59 @@ export function App() {
 
       {/* 主内容区 */}
       <div className="flex-1 flex flex-col min-w-0 h-full">
-        {/* FlClash 极简顶栏（移动端竖屏对话页使用专属 Gemini 顶栏，隐藏外层避免双顶栏） */}
-        {!(!isLandscapeOrTablet && tab === 'chat') && (
-        <header className="no-print shrink-0 px-4 sm:px-6 pt-3 pb-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            {!isLandscapeOrTablet && (
-              <img
-                src={appIconUrl}
-                alt="沪数研习"
-                className="w-8 h-8 rounded-[10px] bg-white p-1 border border-outlineVariant/35 shrink-0 object-contain"
-              />
-            )}
-            <div className="min-w-0">
-              <h1 className="text-lg sm:text-xl font-extrabold tracking-tight truncate leading-tight">
-                {TAB_TITLES[tab]}
-              </h1>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {!isLandscapeOrTablet && tab !== 'mistakes' && (
-              <button
-                type="button"
-                onClick={() => setTab('mistakes')}
-                className="w-9 h-9 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 flex items-center justify-center text-primary fl-pressable"
-                title="快速拍照录错题"
-              >
-                <Camera className="w-4 h-4" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setTab('settings')}
-              className="px-3 py-1.5 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 hover:bg-[rgb(var(--fl-block-bg))] text-[11px] font-semibold text-onSurfaceVariant shrink-0 fl-pressable max-w-[160px] truncate"
+        {/* FlClash 极简顶栏（移动端竖屏切至对话页时平滑折叠隐藏，彻底消除单帧跳变硬切） */}
+        {(() => {
+          const hideOuterHeader = !isLandscapeOrTablet && tab === 'chat';
+          return (
+            <div
+              aria-hidden={hideOuterHeader}
+              className={`no-print shrink-0 grid transition-[grid-template-rows,opacity] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                hideOuterHeader
+                  ? 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                  : 'grid-rows-[1fr] opacity-100'
+              }`}
             >
-              {(tab === 'chat' ? activeChatSelSummary : activeMistakeSelSummary).modelLabel}
-            </button>
-          </div>
-        </header>
-        )}
+              <div className="overflow-hidden">
+                <header className="px-4 sm:px-6 pt-3 pb-2.5 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {!isLandscapeOrTablet && (
+                      <img
+                        src={appIconUrl}
+                        alt="沪数研习"
+                        className="w-8 h-8 rounded-[10px] bg-white p-1 border border-outlineVariant/35 shrink-0 object-contain"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <h1 className="text-lg sm:text-xl font-extrabold tracking-tight truncate leading-tight">
+                        {TAB_TITLES[tab]}
+                      </h1>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {!isLandscapeOrTablet && tab !== 'mistakes' && (
+                      <button
+                        type="button"
+                        onClick={() => setTab('mistakes')}
+                        className="w-9 h-9 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 flex items-center justify-center text-primary fl-pressable"
+                        title="快速拍照录错题"
+                      >
+                        <Camera className="w-4 h-4" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setTab('settings')}
+                      className="px-3 py-1.5 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 hover:bg-[rgb(var(--fl-block-bg))] text-[11px] font-semibold text-onSurfaceVariant shrink-0 fl-pressable max-w-[160px] truncate"
+                    >
+                      {(tab === 'chat' ? activeChatSelSummary : activeMistakeSelSummary).modelLabel}
+                    </button>
+                  </div>
+                </header>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* 全局固定队列摘要条（替换原单一任务条；支持点开详情抽屉进行取消解析、拖拽排序） */}
         {(queueJobs.length > 0 || globalTask.status !== 'idle') && (
@@ -1499,7 +1539,7 @@ export function App() {
                 tabs={tabEntries}
                 animation={tabAnimation}
                 compactMotion={isLandscapeOrTablet}
-                prewarmIds={['mistakes']}
+                prewarmIds={isAndroid ? ['mistakes', 'chat', 'settings'] : ['mistakes']}
                 scrollPaddingClass={viewportPad}
               />
 

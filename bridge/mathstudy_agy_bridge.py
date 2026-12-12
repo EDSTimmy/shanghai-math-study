@@ -2266,6 +2266,43 @@ class MathStudyBridgeServer:
             await self.chat_worker.cancel_session(sid)
         return web.json_response({"ok": True})
 
+    async def handle_prompt(self, request: web.Request) -> web.Response:
+        """单轮独立受控 ACP 推理接口（用于 AI 同构变式生成与独立上下文重做验算）。"""
+        body = await request.json()
+        prompt_text = str(body.get("promptText") or "").strip()
+        system_instruction = str(body.get("systemInstruction") or "").strip()
+        model_id = str(body.get("modelId") or "gemini-4-hydrogen-high").strip()
+        if not prompt_text:
+            return web.json_response({"ok": False, "error": "promptText 不能为空"}, status=400)
+
+        composed = (
+            f"【系统规范要求】\n{system_instruction}\n\n【本次任务】\n{prompt_text}"
+            if system_instruction
+            else prompt_text
+        )
+        blocks: List[Dict[str, Any]] = [{"type": "text", "text": composed}]
+
+        async with self._chat_lock:
+            try:
+                sess = await self.chat_worker.new_session()
+                sid = str(sess.get("sessionId") or "")
+                if not sid:
+                    raise RuntimeError("ACP new_session 未返回 sessionId")
+                await self.chat_worker.set_model(sid, model_id)
+                full_text, prompt_res = await self.chat_worker.prompt_stream(
+                    sid, blocks, on_update=None, timeout=300.0
+                )
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "text": full_text,
+                        "modelId": model_id,
+                        "stopReason": prompt_res.get("stopReason", "end_turn"),
+                    }
+                )
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
     async def handle_sync_diff(self, request: web.Request) -> web.Response:
         body = await request.json()
         res = sync_mistakes_diff_in_db(
@@ -2323,6 +2360,7 @@ class MathStudyBridgeServer:
         app.router.add_post("/v1/mathstudy/queue/clear", self.handle_clear_jobs)
         app.router.add_post("/v1/mathstudy/chat/stream", self.handle_chat_stream)
         app.router.add_post("/v1/mathstudy/chat/cancel", self.handle_chat_cancel)
+        app.router.add_post("/v1/mathstudy/prompt", self.handle_prompt)
         app.router.add_post("/v1/mathstudy/mistakes/sync-diff", self.handle_sync_diff)
         app.router.add_post("/v1/mathstudy/mistakes/sync-push", self.handle_sync_push)
         app.router.add_get("/v1/mathstudy/ws", self.handle_ws)

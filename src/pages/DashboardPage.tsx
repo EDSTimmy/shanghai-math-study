@@ -306,7 +306,7 @@ const DashboardPageInner: React.FC<DashboardPageProps> = ({
                   </div>
                   <div className="h-2 rounded-full bg-[rgb(var(--fl-inset-bg))] overflow-hidden">
                     <div
-                      className={`h-full rounded-full ${barColor} transition-all duration-300`}
+                      className={`h-full rounded-full ${barColor} transition-[width] duration-300`}
                       style={{ width: `${pct}%` }}
                     />
                   </div>
@@ -337,7 +337,7 @@ const DashboardPageInner: React.FC<DashboardPageProps> = ({
                   </div>
                   <div className="h-1.5 rounded-full bg-[rgb(var(--fl-inset-bg))] overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-primary transition-all duration-300"
+                      className="h-full rounded-full bg-primary transition-[width] duration-300"
                       style={{ width: `${Math.round(c.ratio * 100)}%` }}
                     />
                   </div>
@@ -409,7 +409,7 @@ const DashboardPageInner: React.FC<DashboardPageProps> = ({
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className={`w-full sm:max-w-xl max-h-[85vh] overflow-y-auto rounded-t-[28px] sm:rounded-[28px] bg-[rgb(var(--fl-card-bg))] text-onSurface border border-outlineVariant/45 px-5 pt-3 pb-6 safe-pb shadow-2xl transform-gpu transition-all duration-300 [transition-timing-function:cubic-bezier(0.22,1,0.36,1)] ${
+              className={`w-full sm:max-w-xl max-h-[85vh] overflow-y-auto rounded-t-[28px] sm:rounded-[28px] bg-[rgb(var(--fl-card-bg))] text-onSurface border border-outlineVariant/45 px-5 pt-3 pb-6 safe-pb shadow-2xl transform-gpu will-change-transform transition-[transform,opacity] duration-280 [transition-timing-function:cubic-bezier(0.22,1,0.36,1)] ${
                 modalVisible
                   ? 'translate-y-0 sm:scale-100 opacity-100'
                   : 'translate-y-full sm:translate-y-4 sm:scale-95 opacity-0'

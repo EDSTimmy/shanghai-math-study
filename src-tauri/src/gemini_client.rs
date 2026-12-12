@@ -576,6 +576,102 @@ fn build_lan_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("创建局域网客户端失败: {e}"))
 }
 
+#[cfg(target_os = "linux")]
+fn read_local_bridge_port_and_token() -> Result<(u16, String), String> {
+    let home = std::env::var("HOME").map_err(|_| "未找到 HOME 环境变量".to_string())?;
+    let cfg_path = std::path::PathBuf::from(home)
+        .join(".config")
+        .join("com.timmy.mathstudy")
+        .join("bridge_config.json");
+    let mut port: u16 = 18765;
+    let mut token = String::new();
+    if cfg_path.exists() {
+        if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(p) = parsed.get("port").and_then(|v| v.as_u64()) {
+                    port = p as u16;
+                }
+                if let Some(t) = parsed.get("token").and_then(|v| v.as_str()) {
+                    token = t.trim().to_string();
+                }
+            }
+        }
+    }
+    Ok((port, token))
+}
+
+#[cfg(target_os = "linux")]
+async fn resolve_local_bridge_target() -> Result<(String, String), String> {
+    let (mut port, mut token) = read_local_bridge_port_and_token()?;
+    let service_active = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "mathstudy-agy-bridge.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !service_active {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "start", "mathstudy-agy-bridge.service"])
+            .status();
+        let probe_client = build_lan_client(3)?;
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok((p2, t2)) = read_local_bridge_port_and_token() {
+                port = p2;
+                token = t2;
+            }
+            let health_url = format!("http://127.0.0.1:{port}/v1/mathstudy/health");
+            if let Ok(r) = probe_client.get(&health_url).send().await {
+                if r.status().is_success() && !token.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    if token.is_empty() {
+        return Err(
+            "本机 Antigravity ACP/MCP 服务尚未生成配对凭证，请在「设置」中点击启动或重启本机服务。"
+                .to_string(),
+        );
+    }
+    Ok((format!("http://127.0.0.1:{port}"), token))
+}
+
+async fn resolve_bridge_connection(
+    raw_base_url: &str,
+    raw_token: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let trimmed_url = raw_base_url.trim();
+    let trimmed_tok = raw_token.unwrap_or("").trim();
+
+    #[cfg(target_os = "linux")]
+    {
+        let wants_local = trimmed_url.is_empty()
+            || trimmed_url.eq_ignore_ascii_case("local")
+            || trimmed_url.eq_ignore_ascii_case("auto")
+            || trimmed_url.eq_ignore_ascii_case("mcp");
+        if wants_local {
+            let (local_url, local_tok) = resolve_local_bridge_target().await?;
+            return Ok((local_url, Some(local_tok)));
+        }
+        // 兼容旧配置若仍保存 127.0.0.1/localhost，自动同步最新本机密钥防止重置密钥后失配
+        if trimmed_url.contains("127.0.0.1") || trimmed_url.contains("localhost") {
+            if let Ok((local_url, local_tok)) = resolve_local_bridge_target().await {
+                return Ok((local_url, Some(local_tok)));
+            }
+        }
+    }
+
+    let base = validate_lan_base_url(trimmed_url)?;
+    let tok_opt = if trimmed_tok.is_empty() {
+        None
+    } else {
+        Some(trimmed_tok.to_string())
+    };
+    Ok((base, tok_opt))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgyBridgeHttpRequest {
@@ -589,7 +685,8 @@ pub struct AgyBridgeHttpRequest {
 
 #[tauri::command]
 pub async fn antigravity_bridge_request(req: AgyBridgeHttpRequest) -> Result<Value, String> {
-    let base = validate_lan_base_url(&req.base_url)?;
+    let (base, resolved_token) =
+        resolve_bridge_connection(&req.base_url, req.token.as_deref()).await?;
     if !req.path.starts_with("/v1/mathstudy/") {
         return Err(format!("非法的桥接接口路径: {}", req.path));
     }
@@ -608,7 +705,7 @@ pub async fn antigravity_bridge_request(req: AgyBridgeHttpRequest) -> Result<Val
         client.get(&url)
     };
 
-    if let Some(tok) = &req.token {
+    if let Some(tok) = &resolved_token {
         let t = tok.trim();
         if !t.is_empty() {
             builder = builder.header("Authorization", format!("Bearer {t}"));
@@ -655,14 +752,18 @@ pub async fn antigravity_bridge_chat_stream(
     app: tauri::AppHandle,
     req: AgyChatStreamRequest,
 ) -> Result<Value, String> {
-    let base = validate_lan_base_url(&req.base_url)?;
+    let (base, resolved_token) =
+        resolve_bridge_connection(&req.base_url, Some(req.token.as_str())).await?;
     let url = format!("{base}/v1/mathstudy/chat/stream");
     let client = build_lan_client(320)?;
 
-    let mut resp = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", req.token.trim()))
-        .json(&req.body)
+    let mut req_builder = client.post(&url).json(&req.body);
+    if let Some(tok) = &resolved_token {
+        if !tok.trim().is_empty() {
+            req_builder = req_builder.header("Authorization", format!("Bearer {}", tok.trim()));
+        }
+    }
+    let mut resp = req_builder
         .send()
         .await
         .map_err(|e| format!("连接电脑端 Antigravity 对话流失败: {e}"))?;

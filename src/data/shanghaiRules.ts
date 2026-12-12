@@ -20,7 +20,7 @@ export function buildPaperSplitPrompt(paperTitle: string, pageCount: number): st
 
 要求：
 1. 完整识别试卷中每一道题目（兼容填空、选择、解答及跨页合并），还原清晰准确的题干 LaTeX（行内公式用 $...$，独立公式用 $$...$$）。
-2. 知识点 ID 必须且只能从下方《上海高考数学 60 考点固定字典》中选择，严禁自造标签：
+2. 知识点 ID 必须且只能从下方《上海高考数学 64 考点固定字典》中选择，严禁自造标签：
 ${buildTaxonomyPromptText()}
 3. 数学思想标签只能从以下枚举选择：${MATH_THOUGHT_TAGS.join('、')}。
 4. 若某道题配有几何图、函数图、统计图或表格图，请在 figures 中给出该配图所在页码（1-based）及高精度归一化裁剪框 bbox_norm = [ymin, xmin, ymax, xmax]（取值 0 到 1000 的整数，稍微留出文字标注边距避免切掉字母）；同时如果是函数/圆锥曲线/立体几何题，强烈建议一并生成可矢量渲染的 diagram（2d 或 3d，格式见下文）。若无配图则 figures 为 []、diagram 为 null。
@@ -117,14 +117,14 @@ ${buildTaxonomyPromptText()}
 - JSON 字符串值中的换行请严格使用标准 JSON 单反斜杠 \\n（切勿把换行双写成字面量 \\\\n）；所有数学公式统一使用 $...$ 与 $$...$$（不要混用 \\(...\\) 或 \\[...\\]）。
 
 关于精确图解（diagram）：
-- 仅当题目涉及函数图像、圆锥曲线、平面几何、概率统计分布或立体几何时生成 diagram，否则设为 null。
-- 若为 2D 图形（函数/解析几何/平面几何），设置 "kind": "2d" 并填充 spec_2d：
+- 仅当题目涉及函数图像、圆锥曲线、平面几何、概率统计分布或立体几何时生成 diagram，否则设为 null。严禁使用 "type"、"x_range"、"segments"、"cylinders" 等非标准键名。
+- 若为 2D 图形（函数/解析几何/平面几何/复平面轨迹），外层必须设为 {"kind": "2d", "spec_2d": { ... }}，其中 spec_2d 包含：
   - xRange: [xmin, xmax], yRange: [ymin, ymax]
-  - curves: [{ expr: "x^2 - 2*x", color: "#2563eb", label: "f(x)" }] （表达式自变量统一使用 x；使用标准 JS/mathjs 语法如 x^2, abs(x), sin(x), exp(x), log(x), log(x)/log(5), log10(x), sqrt(x)）
+  - curves: [{ expr: "x^2 - 2*x", color: "#2563eb", label: "f(x)" }] （表达式自变量统一使用 x；使用标准 JS/mathjs 语法如 x^2, abs(x), sin(x), cos(x), tan(x), exp(x), log(x), log(x)/log(5), log10(x), sqrt(x)；分段函数可用三目语法如 x <= 2 ? x^2 : (0/0)）
   - lines: [{ x1, y1, x2, y2, dashed?: boolean, color?: string, label?: string }]
-  - ellipses: [{ cx, cy, rx, ry, color?: string, dashed?: boolean, label?: string }] （圆或椭圆）
+  - ellipses: [{ cx, cy, rx, ry, color?: string, dashed?: boolean, label?: string }] （椭圆，或圆取 rx = ry = r）
   - points: [{ x, y, label: "A(1,2)", color?: string }]
-- 若为 3D 立体几何（柱锥台球、空间建系辅助线），设置 "kind": "3d" 并填充 spec_3d：
+- 若为 3D 立体几何（柱锥台球、空间建系辅助线；圆柱/圆锥等曲面体可用底面正多边形顶点与母线逼近），外层必须设为 {"kind": "3d", "spec_3d": { ... }}，其中 spec_3d 包含：
   - vertices: [{ name: "P", x: 0, y: 0, z: 2 }, ...] （建议坐标中心接近原点、跨度约 2~5）
   - edges: [{ from: "P", to: "A", style: "solid" | "dashed" | "highlight", color?: string }]
   - faces: [{ vertices: ["A","B","C"], color?: "#3b82f6", opacity?: 0.18 }]

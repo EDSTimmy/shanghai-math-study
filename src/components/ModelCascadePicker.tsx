@@ -118,19 +118,23 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
 
   return createPortal(
     <div
-      className={`fixed inset-0 z-[115] flex items-end sm:items-center justify-center p-0 sm:p-4 transition-colors duration-200 ${
-        visible ? 'bg-black/60' : 'bg-black/0'
+      className={`fixed inset-0 z-[115] flex items-end sm:items-center justify-center p-0 sm:p-4 transition-colors duration-240 ease-out ${
+        visible ? 'bg-black/60' : 'bg-black/0 pointer-events-none'
       }`}
       onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/60 shadow-2xl overflow-hidden transition-all duration-200 ${
+        className={`w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/60 shadow-2xl overflow-hidden safe-pb transform-gpu will-change-transform transition-[transform,opacity] duration-260 ease-[cubic-bezier(0.22,1,0.36,1)] ${
           visible
-            ? 'opacity-100 translate-y-0 scale-100'
-            : 'opacity-0 translate-y-6 sm:translate-y-2 sm:scale-95'
+            ? 'opacity-100 translate-y-0 sm:scale-100'
+            : 'opacity-0 translate-y-full sm:translate-y-4 sm:scale-95'
         }`}
       >
+        {/* 移动端拖拽指示条 */}
+        <div className="sm:hidden pt-2.5 flex justify-center">
+          <div className="w-10 h-1 rounded-full bg-outlineVariant/70" />
+        </div>
         {/* 头部标题与层级指示 */}
         <div className="px-4 py-3.5 border-b border-outlineVariant/35 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">

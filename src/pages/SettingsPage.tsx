@@ -17,6 +17,7 @@ import {
   Square,
   KeyRound,
   Cpu,
+  Wand2,
 } from 'lucide-react';
 import {
   AppSettingsState,
@@ -29,11 +30,16 @@ import {
   antigravityBridgeApi,
   controlLocalBridge,
   formatErrorMessage,
+  formatSelectionSummary,
   getLocalBridgeStatus,
+  getProviderCatalog,
   hasAntigravityConfig,
   hasDeepSeekKey,
   LocalBridgeStatus,
+  normalizeSelection,
+  resolveVariantAdaptConfig,
   testGeminiApiConnection,
+  VariantAdaptConfig,
 } from '../services/llmService';
 import {
   TabAnimationMode,
@@ -187,7 +193,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
       return;
     }
 
-    if (!hasAntigravityConfig(settings.ai)) {
+    if (isMobileApp && !hasAntigravityConfig(settings.ai)) {
       setAgyTestRes({
         ok: false,
         msg: '请先填写电脑端局域网地址与配对 Token。',
@@ -198,13 +204,16 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
     setAgyTestRes(null);
     try {
       const meta = await antigravityBridgeApi.fetchMeta(settings.ai);
+      if (!isMobileApp) {
+        void refreshLocalBridge();
+      }
       const models = Array.isArray(meta.availableModels) ? meta.availableModels : [];
       if (models.length > 0) {
         await updateAi({ antigravityModelsCache: models });
       }
       const mistakeCnt = meta.dbStats?.mistakeCount ?? 0;
       let syncNote = '';
-      if (onSyncWithBridge) {
+      if (isMobileApp && onSyncWithBridge) {
         const rep = await onSyncWithBridge();
         if (rep) {
           const syncParts: string[] = [];
@@ -220,7 +229,9 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
       }
       setAgyTestRes({
         ok: true,
-        msg: `连接成功！已同步电脑端 ${models.length} 个模型挡位，电脑错题库当前共 ${mistakeCnt} 题${syncNote}。`,
+        msg: isMobileApp
+          ? `连接成功！已同步电脑端 ${models.length} 个模型挡位，电脑错题库当前共 ${mistakeCnt} 题${syncNote}。`
+          : `本机 ACP/MCP 服务已自动直连！已同步 ${models.length} 个可用模型挡位，当前本机错题库共 ${mistakeCnt} 题。`,
       });
     } catch (e) {
       setAgyTestRes({ ok: false, msg: formatErrorMessage(e) });
@@ -235,11 +246,8 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
       const info = await controlLocalBridge(action);
       setLocalBridge(info);
       if (action === 'reset_token' && info.token) {
-        if (settings.ai.antigravityHost?.includes('127.0.0.1')) {
-          await updateAi({ antigravityToken: info.token });
-        }
-        setCopyToast('已生成全新配对密钥并重启服务');
-        setTimeout(() => setCopyToast(''), 2500);
+        setCopyToast('已生成全新配对密钥并重启服务（本机已自动同步，手机端请更新 Token）');
+        setTimeout(() => setCopyToast(''), 2800);
       }
     } catch (e) {
       setAgyTestRes({ ok: false, msg: formatErrorMessage(e) });
@@ -436,7 +444,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                     key={seed.id}
                     type="button"
                     onClick={() => updateTheme({ seedId: seed.id as ThemeSeedId })}
-                    className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium transition-all fl-pressable ${
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium transition-colors fl-pressable ${
                       active
                         ? 'bg-primaryContainer text-onPrimaryContainer ring-2 ring-primary'
                         : 'bg-[rgb(var(--fl-block-bg))] text-onSurface'
@@ -462,7 +470,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
       >
         <div className="p-4 space-y-4">
           {copyToast && (
-            <div className="rounded-xl bg-primaryContainer text-onPrimaryContainer px-3 py-1.5 text-xs font-medium">
+            <div className="rounded-xl bg-primaryContainer text-onPrimaryContainer px-3 py-1.5 text-xs font-medium animate-fade-in">
               {copyToast}
             </div>
           )}
@@ -605,22 +613,38 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
             )}
           </div>
 
-          {/* Antigravity 电脑端（家庭局域网协作与额度共享） */}
+          {/* Antigravity 本机 ACP/MCP 服务（桌面端自动直连；手机端局域网配对） */}
           <div className="fl-block p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Server className="w-4 h-4 text-primary" />
-                <span className="text-xs font-bold">Antigravity 电脑端 · 家庭局域网直连</span>
+                <span className="text-xs font-bold">
+                  {isMobileApp
+                    ? 'Antigravity 电脑端 · 家庭局域网直连'
+                    : 'Antigravity 本机 ACP/MCP 服务 · 自动直连'}
+                </span>
               </div>
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
-                  hasAntigravityConfig(settings.ai)
-                    ? 'bg-emerald-500/15 text-emerald-400'
-                    : 'bg-[rgb(var(--fl-card-bg))] text-onSurfaceVariant'
-                }`}
-              >
-                {hasAntigravityConfig(settings.ai) ? '已配对' : '未配对'}
-              </span>
+              {isMobileApp ? (
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                    hasAntigravityConfig(settings.ai)
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-[rgb(var(--fl-card-bg))] text-onSurfaceVariant'
+                  }`}
+                >
+                  {hasAntigravityConfig(settings.ai) ? '已配对' : '未配对'}
+                </span>
+              ) : (
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                    localBridge?.serviceActive !== false
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-amber-500/15 text-amber-400'
+                  }`}
+                >
+                  {localBridge?.serviceActive === false ? '待唤醒 · 自动拉起' : '本机自动直连'}
+                </span>
+              )}
             </div>
 
             {!isMobileApp && localBridge?.supported && (
@@ -642,7 +666,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                         type="button"
                         disabled={bridgeActionBusy}
                         onClick={() => handleLocalBridgeControl('start')}
-                        className="px-2.5 py-1 rounded-full bg-primary text-onPrimary text-[11px] font-semibold inline-flex items-center gap-1"
+                        className="px-2.5 py-1 rounded-full bg-primary text-onPrimary text-[11px] font-semibold inline-flex items-center gap-1 fl-pressable"
                       >
                         <Play className="w-3 h-3" /> 启动
                       </button>
@@ -652,7 +676,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                           type="button"
                           disabled={bridgeActionBusy}
                           onClick={() => handleLocalBridgeControl('restart')}
-                          className="px-2.5 py-1 rounded-full bg-secondaryContainer text-onSecondaryContainer text-[11px] font-semibold inline-flex items-center gap-1"
+                          className="px-2.5 py-1 rounded-full bg-secondaryContainer text-onSecondaryContainer text-[11px] font-semibold inline-flex items-center gap-1 fl-pressable"
                         >
                           <RefreshCw className="w-3 h-3" /> 重启
                         </button>
@@ -660,7 +684,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                           type="button"
                           disabled={bridgeActionBusy}
                           onClick={() => handleLocalBridgeControl('stop')}
-                          className="px-2.5 py-1 rounded-full bg-errorContainer text-onErrorContainer text-[11px] font-semibold inline-flex items-center gap-1"
+                          className="px-2.5 py-1 rounded-full bg-errorContainer text-onErrorContainer text-[11px] font-semibold inline-flex items-center gap-1 fl-pressable"
                         >
                           <Square className="w-3 h-3" /> 停止
                         </button>
@@ -670,11 +694,15 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                       type="button"
                       disabled={bridgeActionBusy}
                       onClick={() => handleLocalBridgeControl('reset_token')}
-                      className="px-2.5 py-1 rounded-full bg-[rgb(var(--fl-block-bg))] text-[11px] font-semibold inline-flex items-center gap-1"
+                      className="px-2.5 py-1 rounded-full bg-[rgb(var(--fl-block-bg))] text-[11px] font-semibold inline-flex items-center gap-1 fl-pressable"
                     >
                       <KeyRound className="w-3 h-3" /> 重置密钥
                     </button>
                   </div>
+                </div>
+
+                <div className="text-[11px] text-onSurfaceVariant leading-relaxed">
+                  电脑端对话、错题队列与同构变式改编均自动调用本机 ACP/MCP 沙盒服务，无需填写回环地址或密钥。下方地址与配对 Token 仅供手机端局域网配对使用：
                 </div>
 
                 {localBridge.lanUrls && localBridge.lanUrls.length > 0 && (
@@ -686,7 +714,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                           key={u}
                           type="button"
                           onClick={() => copyTextWithToast(u, '局域网地址')}
-                          className="px-2.5 py-1 rounded-lg bg-[rgb(var(--fl-block-bg))] font-mono text-[11px] inline-flex items-center gap-1 hover:bg-primaryContainer"
+                          className="px-2.5 py-1 rounded-lg bg-[rgb(var(--fl-block-bg))] font-mono text-[11px] inline-flex items-center gap-1 hover:bg-primaryContainer fl-pressable"
                         >
                           <span>{u}</span>
                           <Copy className="w-3 h-3 text-primary" />
@@ -699,34 +727,22 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                 {localBridge.token && (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-mono text-[11px] truncate max-w-[260px] text-onSurfaceVariant">
-                      配对 Token：{showBridgeToken ? localBridge.token : '••••••••••••••••'}
+                      手机端配对 Token：{showBridgeToken ? localBridge.token : '••••••••••••••••'}
                     </div>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => setShowBridgeToken((v) => !v)}
-                        className="px-2 py-0.5 rounded-lg bg-[rgb(var(--fl-block-bg))] text-[11px]"
+                        className="px-2 py-0.5 rounded-lg bg-[rgb(var(--fl-block-bg))] text-[11px] fl-pressable"
                       >
                         {showBridgeToken ? '隐藏' : '显示'}
                       </button>
                       <button
                         type="button"
                         onClick={() => copyTextWithToast(localBridge.token || '', '配对 Token')}
-                        className="px-2.5 py-0.5 rounded-lg bg-primaryContainer text-onPrimaryContainer text-[11px] font-semibold inline-flex items-center gap-1"
+                        className="px-2.5 py-0.5 rounded-lg bg-primaryContainer text-onPrimaryContainer text-[11px] font-semibold inline-flex items-center gap-1 fl-pressable"
                       >
                         <Copy className="w-3 h-3" /> 复制 Token
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateAi({
-                            antigravityHost: `http://127.0.0.1:${localBridge.port || 18765}`,
-                            antigravityToken: localBridge.token || '',
-                          })
-                        }
-                        className="px-2.5 py-0.5 rounded-lg bg-primary text-onPrimary text-[11px] font-semibold"
-                      >
-                        填入本机配置
                       </button>
                     </div>
                   </div>
@@ -740,21 +756,23 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <input
-                value={settings.ai.antigravityHost ?? ''}
-                onChange={(e) => updateAi({ antigravityHost: e.target.value })}
-                placeholder="电脑局域网地址，如 http://192.168.1.12:18765"
-                className="w-full rounded-2xl bg-surfaceContainerLowest px-3.5 py-2 text-xs font-mono border border-outlineVariant/40 focus:outline-none focus:border-primary"
-              />
-              <input
-                type="password"
-                value={settings.ai.antigravityToken ?? ''}
-                onChange={(e) => updateAi({ antigravityToken: e.target.value })}
-                placeholder="电脑端配对 Token"
-                className="w-full rounded-2xl bg-surfaceContainerLowest px-3.5 py-2 text-xs font-mono border border-outlineVariant/40 focus:outline-none focus:border-primary"
-              />
-            </div>
+            {isMobileApp && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  value={settings.ai.antigravityHost ?? ''}
+                  onChange={(e) => updateAi({ antigravityHost: e.target.value })}
+                  placeholder="电脑局域网地址，如 http://192.168.1.12:18765"
+                  className="w-full rounded-2xl bg-surfaceContainerLowest px-3.5 py-2 text-xs font-mono border border-outlineVariant/40 focus:outline-none focus:border-primary"
+                />
+                <input
+                  type="password"
+                  value={settings.ai.antigravityToken ?? ''}
+                  onChange={(e) => updateAi({ antigravityToken: e.target.value })}
+                  placeholder="电脑端配对 Token"
+                  className="w-full rounded-2xl bg-surfaceContainerLowest px-3.5 py-2 text-xs font-mono border border-outlineVariant/40 focus:outline-none focus:border-primary"
+                />
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -768,16 +786,18 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
                 ) : (
                   <Wifi className="w-3.5 h-3.5" />
                 )}
-                测试连接并双向同步
+                {isMobileApp ? '测试连接并双向同步' : '检测本机服务并刷新模型列表'}
               </button>
               <span className="text-[11px] text-onSurfaceVariant">
-                每次连接自动合并双端错题（含 SVG 修改与删题同步）
+                {isMobileApp
+                  ? '每次连接自动合并双端错题（含 SVG 修改与删题同步）'
+                  : '自动发现本机凭证并同步最新可用模型挡位'}
               </span>
             </div>
 
             {agyTestRes && (
               <div
-                className={`rounded-xl p-2.5 text-xs flex items-start gap-2 border ${
+                className={`rounded-xl p-2.5 text-xs flex items-start gap-2 border animate-fade-in ${
                   agyTestRes.ok
                     ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40'
                     : 'bg-errorContainer text-onErrorContainer border-error/50'
@@ -794,6 +814,193 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
           </div>
         </div>
       </PrismGroupedSection>
+
+      {/* 2.5 AI 同构变式改编专用设置板块（仅桌面端组卷使用） */}
+      {!isMobileApp &&
+        (() => {
+          const variantCfg = resolveVariantAdaptConfig(settings.ai);
+          const catalog = getProviderCatalog(settings.ai, true);
+          const activeProv = catalog.find((p) => p.id === variantCfg.provider) ?? catalog[0];
+          const activeMod =
+            activeProv?.models.find((m) => m.id === variantCfg.model) ?? activeProv?.models[0];
+          const variantSummary = formatSelectionSummary(variantCfg);
+          const updateVariantCfg = (patch: Partial<VariantAdaptConfig>) => {
+            const merged = { ...variantCfg, ...patch };
+            const norm = normalizeSelection(merged, settings.ai, true);
+            void updateAi({
+              variantConfig: {
+                provider: norm.provider,
+                model: norm.model,
+                effort: norm.effort,
+                enableIndependentVerify: merged.enableIndependentVerify,
+                enableCodeExecution: merged.enableCodeExecution,
+              },
+            });
+          };
+          return (
+            <PrismGroupedSection
+              title="AI 同构变式改编 · 模型与验算设置"
+              caption="专为「组卷」页同构变式生成与独立验算定制通道、模型、思考强度与核验策略"
+              trailing={
+                <span className="px-2.5 py-0.5 rounded-full bg-primaryContainer text-onPrimaryContainer text-[11px] font-semibold">
+                  {variantSummary.fullText}
+                </span>
+              }
+            >
+              <div className="p-4 space-y-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-onSurfaceVariant">
+                    <Wand2 className="w-3.5 h-3.5 text-primary" />
+                    <span>调用通道</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {catalog.map((p) => {
+                      const active = p.id === variantCfg.provider;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            const nextMod = p.models[0];
+                            const nextEffort =
+                              nextMod?.efforts.find((e) => e.id === 'high')?.id ??
+                              nextMod?.efforts[0]?.id ??
+                              'default';
+                            updateVariantCfg({
+                              provider: p.id,
+                              model: nextMod?.id || '',
+                              effort: nextEffort,
+                            });
+                          }}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border fl-pressable ${
+                            active
+                              ? 'bg-primary text-onPrimary border-primary'
+                              : 'bg-surfaceContainerLowest text-onSurface border-outlineVariant/50 hover:border-primary/50'
+                          }`}
+                        >
+                          {p.label}
+                          {!p.configured && (
+                            <span className="ml-1 opacity-65 text-[10px]">(未配)</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {activeProv && activeProv.id !== 'clipboard' && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-onSurfaceVariant">
+                      变式生成与验算模型（{activeProv.label}）
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeProv.models.map((m) => {
+                        const active = m.id === variantCfg.model;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              const keepEff = m.efforts.find(
+                                (e) => e.id === variantCfg.effort,
+                              )?.id;
+                              const fallbackEff =
+                                m.efforts.find((e) => e.id === 'high')?.id ??
+                                m.efforts[0]?.id ??
+                                'default';
+                              updateVariantCfg({
+                                model: m.id,
+                                effort: keepEff || fallbackEff,
+                              });
+                            }}
+                            className={`px-3 py-1.5 rounded-xl text-xs transition-colors border text-left fl-pressable ${
+                              active
+                                ? 'bg-primaryContainer text-onPrimaryContainer border-primary font-bold'
+                                : 'bg-surfaceContainerLowest text-onSurface border-outlineVariant/50 hover:border-primary/40 font-medium'
+                            }`}
+                          >
+                            <div>{m.label}</div>
+                            {m.hint && <div className="text-[10px] opacity-75">{m.hint}</div>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {activeMod && activeMod.efforts.length > 1 && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-onSurfaceVariant">思考强度</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeMod.efforts.map((ef) => {
+                        const active = ef.id === variantCfg.effort;
+                        return (
+                          <button
+                            key={ef.id}
+                            type="button"
+                            onClick={() => updateVariantCfg({ effort: ef.id })}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border fl-pressable ${
+                              active
+                                ? 'bg-primary text-onPrimary border-primary'
+                                : 'bg-surfaceContainerLowest text-onSurface border-outlineVariant/50 hover:border-primary/40'
+                            }`}
+                          >
+                            {ef.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {activeMod.efforts.find((e) => e.id === variantCfg.effort)?.hint && (
+                      <div className="text-[11px] text-onSurfaceVariant">
+                        {activeMod.efforts.find((e) => e.id === variantCfg.effort)?.hint}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {variantCfg.provider !== 'clipboard' && (
+                  <div className="fl-block p-3 space-y-2.5">
+                    <label className="flex items-center justify-between gap-3 text-xs cursor-pointer">
+                      <div>
+                        <div className="font-semibold text-onSurface">开启独立上下文双重验算</div>
+                        <div className="text-[11px] text-onSurfaceVariant">
+                          生成变式后自动另起独立会话盲做重算，比对最终答案与题干严密性
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={variantCfg.enableIndependentVerify}
+                        onChange={(e) =>
+                          updateVariantCfg({ enableIndependentVerify: e.target.checked })
+                        }
+                        className="accent-primary w-4 h-4 rounded shrink-0"
+                      />
+                    </label>
+
+                    {variantCfg.provider === 'api' && (
+                      <label className="flex items-center justify-between gap-3 text-xs cursor-pointer pt-2 border-t border-outlineVariant/30">
+                        <div>
+                          <div className="font-semibold text-onSurface">开启云端 Python 沙盒验算</div>
+                          <div className="text-[11px] text-onSurfaceVariant">
+                            在 Gemini API 调用中允许模型运行 Python 代码核验数值与方程
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={variantCfg.enableCodeExecution}
+                          onChange={(e) =>
+                            updateVariantCfg({ enableCodeExecution: e.target.checked })
+                          }
+                          className="accent-primary w-4 h-4 rounded shrink-0"
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
+            </PrismGroupedSection>
+          );
+        })()}
 
       {/* 3. 数据备份与跨设备同步 */}
       <PrismGroupedSection
@@ -823,7 +1030,7 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
           </div>
 
           {pendingImport && (
-            <div className="fl-block p-4 space-y-3 border border-primary/50">
+            <div className="fl-block p-4 space-y-3 border border-primary/50 animate-fade-in">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <div className="text-xs font-bold text-primary">
