@@ -17,6 +17,9 @@ import {
   SlidersHorizontal,
   X,
   ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
   ListPlus,
   MessageSquarePlus,
   PanelLeftClose,
@@ -201,6 +204,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
   const [cachedDeleteMistake, setCachedDeleteMistake] = useState<MistakeRecord | null>(null);
   const [deletingMistakeBusy, setDeletingMistakeBusy] = useState(false);
   const [splitListCollapsed, setSplitListCollapsed] = useState(false);
+  const [revealedAnswerId, setRevealedAnswerId] = useState<string | null>(null);
 
   useEffect(() => {
     if (editingMistake) {
@@ -379,6 +383,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
   // 响应来自「概览」板块的精准跳转指令
   useEffect(() => {
     if (!navIntent) return;
+    setRevealedAnswerId(null);
     const allMistakes = mistakesRef.current;
     const allKpStates = kpStatesRef.current;
     const fullGrouped = groupMistakesByKnowledgePoint(allMistakes, allKpStates);
@@ -524,6 +529,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
   const openKpSubmenu = (kpId: string) => {
     setNavDirection('push');
     setActiveKpId(kpId);
+    setRevealedAnswerId(null);
     const firstInKp =
       allGroupsByKpId[kpId]?.primaryMistakes[0] ??
       mistakes.find((m) => m.primaryKpId === kpId);
@@ -536,11 +542,13 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
   const backToKpList = () => {
     setNavDirection('pop');
     setActiveKpId(null);
+    setRevealedAnswerId(null);
     setViewLevel('kp_list');
   };
 
   const openMistakeDetail = (m: MistakeRecord) => {
     setSelectedId(m.id);
+    setRevealedAnswerId(null);
     if (!isSplitLayout) {
       setNavDirection('push');
       setViewLevel('mistake_detail');
@@ -549,6 +557,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
 
   const backToKpSubmenu = () => {
     setNavDirection('pop');
+    setRevealedAnswerId(null);
     setViewLevel(activeKpId ? 'kp_detail' : 'kp_list');
   };
 
@@ -949,54 +958,141 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
         <MathContent text={m.stemLatex} />
       </div>
 
-      <div className="rounded-2xl bg-tertiaryContainer/35 p-3.5 text-xs space-y-1 border border-outlineVariant/40">
-        <div className="font-bold text-onSurface">手写与错因诊断</div>
-        <MathContent text={m.handwritingDiagnosis} className="text-xs" />
-      </div>
-
-      {m.diagram?.kind === '2d' && m.diagram.spec_2d && (
-        <MathDiagram2D spec={m.diagram.spec_2d} />
-      )}
-      {m.diagram?.kind === '3d' && m.diagram.spec_3d && (
-        <Geometry3DCanvas spec={m.diagram.spec_3d} />
-      )}
-
-      <div className="rounded-2xl bg-surfaceContainerLowest p-4 border border-outlineVariant/40">
-        <MathContent text={m.shanghaiSolutionMd} />
-        {m.finalAnswer && (
-          <div className="mt-3 pt-2.5 border-t border-outlineVariant/40 flex items-center gap-2 text-sm font-bold text-primary">
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>最终答案：</span>
-            <MathContent text={m.finalAnswer} className="inline font-bold" />
-          </div>
-        )}
-      </div>
-
-      {m.verificationNote && (
-        <div className="text-[11px] text-onSurfaceVariant px-1 leading-relaxed">
-          验算备注：{m.verificationNote}
-        </div>
-      )}
-
-      {m.codeLogs && m.codeLogs.length > 0 && (
-        <details className="fl-block p-3 text-xs">
-          <summary className="cursor-pointer font-semibold text-primary select-none">
-            查看云端 Python 验算过程（{m.codeLogs.length} 步）
-          </summary>
-          <div className="mt-2.5 space-y-2">
-            {m.codeLogs.map((log, idx) => (
-              <div key={idx} className="space-y-1">
-                <div className="text-[10.5px] font-semibold text-onSurfaceVariant">
-                  {log.kind === 'code' ? '执行代码' : '运行输出'}
+      {(() => {
+        const isAnswerRevealed = revealedAnswerId === m.id;
+        const hasDiagram = Boolean(
+          (m.diagram?.kind === '2d' && m.diagram.spec_2d) ||
+            (m.diagram?.kind === '3d' && m.diagram.spec_3d),
+        );
+        const hasCodeLogs = Boolean(m.codeLogs && m.codeLogs.length > 0);
+        return (
+          <div className="rounded-2xl border border-outlineVariant/45 bg-surfaceContainerLowest/70 overflow-hidden transition-colors duration-240">
+            <button
+              type="button"
+              onClick={() => setRevealedAnswerId(isAnswerRevealed ? null : m.id)}
+              aria-expanded={isAnswerRevealed}
+              className={`w-full px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors duration-200 fl-pressable ${
+                isAnswerRevealed
+                  ? 'bg-primaryContainer/35 border-b border-outlineVariant/35'
+                  : 'hover:bg-[rgb(var(--fl-block-bg))]'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 transition-colors duration-200 ${
+                    isAnswerRevealed
+                      ? 'bg-primary text-onPrimary'
+                      : 'bg-primaryContainer text-onPrimaryContainer'
+                  }`}
+                >
+                  {isAnswerRevealed ? (
+                    <EyeOff className="w-4 h-4" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-[13px] font-bold text-onSurface flex flex-wrap items-center gap-1.5">
+                    <span>{isAnswerRevealed ? '参考答案与规范解析' : '答案与解析已隐藏'}</span>
+                    {!isAnswerRevealed && hasDiagram && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-primary/12 text-primary text-[10px] font-semibold">
+                        含{m.diagram?.kind === '3d' ? '3D' : '2D'}图解
+                      </span>
+                    )}
+                    {!isAnswerRevealed && hasCodeLogs && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-500 text-[10px] font-semibold">
+                        含验算
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-onSurfaceVariant mt-0.5 truncate">
+                    {isAnswerRevealed
+                      ? '点击右侧按钮可再次隐藏，便于独立重做自测'
+                      : '先独立思考再点击展开核对思路与最终答案'}
+                  </div>
                 </div>
-                <pre className="rounded-xl bg-surfaceContainerLowest border border-outlineVariant/40 p-2.5 text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-words">
-                  {log.content}
-                </pre>
               </div>
-            ))}
+              <span
+                className={`px-3 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1 shrink-0 transition-colors duration-200 ${
+                  isAnswerRevealed
+                    ? 'bg-[rgb(var(--fl-block-bg))] text-onSurface'
+                    : 'bg-primary text-onPrimary'
+                }`}
+              >
+                <span>{isAnswerRevealed ? '收起答案' : '展开答案'}</span>
+                {isAnswerRevealed ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </span>
+            </button>
+
+            <div
+              className={`grid transition-[grid-template-rows,opacity] duration-260 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                isAnswerRevealed ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+              }`}
+            >
+              <div className="overflow-hidden min-h-0">
+                {isAnswerRevealed && (
+                  <div className="p-3.5 sm:p-4 space-y-3.5 animate-fade-in">
+                    {m.handwritingDiagnosis && (
+                      <div className="rounded-2xl bg-tertiaryContainer/35 p-3.5 text-xs space-y-1 border border-outlineVariant/40">
+                        <div className="font-bold text-onSurface">手写与错因诊断</div>
+                        <MathContent text={m.handwritingDiagnosis} className="text-xs" />
+                      </div>
+                    )}
+
+                    {m.diagram?.kind === '2d' && m.diagram.spec_2d && (
+                      <MathDiagram2D spec={m.diagram.spec_2d} />
+                    )}
+                    {m.diagram?.kind === '3d' && m.diagram.spec_3d && (
+                      <Geometry3DCanvas spec={m.diagram.spec_3d} />
+                    )}
+
+                    <div className="rounded-2xl bg-surfaceContainerLowest p-4 border border-outlineVariant/40">
+                      <MathContent text={m.shanghaiSolutionMd} />
+                      {m.finalAnswer && (
+                        <div className="mt-3 pt-2.5 border-t border-outlineVariant/40 flex items-center gap-2 text-sm font-bold text-primary">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>最终答案：</span>
+                          <MathContent text={m.finalAnswer} className="inline font-bold" />
+                        </div>
+                      )}
+                    </div>
+
+                    {m.verificationNote && (
+                      <div className="text-[11px] text-onSurfaceVariant px-1 leading-relaxed">
+                        验算备注：{m.verificationNote}
+                      </div>
+                    )}
+
+                    {m.codeLogs && m.codeLogs.length > 0 && (
+                      <details className="fl-block p-3 text-xs">
+                        <summary className="cursor-pointer font-semibold text-primary select-none">
+                          查看云端 Python 验算过程（{m.codeLogs.length} 步）
+                        </summary>
+                        <div className="mt-2.5 space-y-2">
+                          {m.codeLogs.map((log, idx) => (
+                            <div key={idx} className="space-y-1">
+                              <div className="text-[10.5px] font-semibold text-onSurfaceVariant">
+                                {log.kind === 'code' ? '执行代码' : '运行输出'}
+                              </div>
+                              <pre className="rounded-xl bg-surfaceContainerLowest border border-outlineVariant/40 p-2.5 text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-words">
+                                {log.content}
+                              </pre>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
-        </details>
-      )}
+        );
+      })()}
 
       <div className="fl-block p-3.5 space-y-2">
         <div className="flex items-center justify-between text-xs">

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Wand2,
   Sparkles,
@@ -13,6 +14,11 @@ import {
   Clock,
   X,
   CheckCircle2,
+  Trash2,
+  Eye,
+  EyeOff,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   ERROR_CAUSES,
@@ -61,6 +67,7 @@ interface PracticePageProps {
   variantQueueJobs?: AnalysisQueueJob[];
   navTargetSet?: { setId: string; nonce: number } | null;
   onSavePracticeSet: (ps: PracticeSetRecord) => Promise<void>;
+  onDeletePracticeSet: (practiceSetId: string) => Promise<void>;
   onEnqueueVariantJobs?: (items: VariantQueueMeta[]) => void;
   onCancelVariantJob?: (jobId: string) => void;
   onOpenSettings?: () => void;
@@ -75,6 +82,7 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
   variantQueueJobs = [],
   navTargetSet = null,
   onSavePracticeSet,
+  onDeletePracticeSet,
   onEnqueueVariantJobs,
   onCancelVariantJob,
   onOpenSettings,
@@ -96,6 +104,51 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
   const previewPrintRef = useRef(false);
   previewPrintRef.current = previewPrintMode;
 
+  // 每题参考答案/变式解析默认隐藏，按题号独立展开/收起，切卷自动重置
+  const [revealedItemKeys, setRevealedItemKeys] = useState<Record<string, boolean>>({});
+
+  // 删除练习卷二次确认弹窗（两阶段平滑动效）
+  const [pendingDeleteSet, setPendingDeleteSet] = useState<PracticeSetRecord | null>(null);
+  const [deleteModalMounted, setDeleteModalMounted] = useState(false);
+  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
+  const [cachedDeleteSet, setCachedDeleteSet] = useState<PracticeSetRecord | null>(null);
+  const [deletingSetBusy, setDeletingSetBusy] = useState(false);
+  const pendingDeleteSetRef = useRef<PracticeSetRecord | null>(null);
+  pendingDeleteSetRef.current = pendingDeleteSet;
+
+  useEffect(() => {
+    setRevealedItemKeys({});
+  }, [currentSet?.id]);
+
+  useEffect(() => {
+    if (pendingDeleteSet) {
+      setCachedDeleteSet(pendingDeleteSet);
+      setDeleteModalMounted(true);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setDeleteModalVisible(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setDeleteModalVisible(false);
+    const t = window.setTimeout(() => setDeleteModalMounted(false), 220);
+    return () => window.clearTimeout(t);
+  }, [pendingDeleteSet]);
+
+  useEffect(() => {
+    if (!pendingDeleteSet) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingSetBusy) {
+        setPendingDeleteSet(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingDeleteSet, deletingSetBusy]);
+
   useEffect(() => {
     if (!navTargetSet) return;
     setActiveSetId(navTargetSet.setId);
@@ -104,6 +157,10 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
 
   useEffect(() => {
     return registerBackHandler(80, () => {
+      if (pendingDeleteSetRef.current) {
+        setPendingDeleteSet(null);
+        return true;
+      }
       if (previewPrintRef.current) {
         setPreviewPrintMode(false);
         return true;
@@ -270,6 +327,31 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
         variantCfg.provider === 'antigravity' ? 'Antigravity FIFO 队列' : 'API 并发改编'
       }），可在顶部队列面板调序或取消`,
     );
+  };
+
+  const handleConfirmDeletePracticeSet = async () => {
+    if (!pendingDeleteSet || deletingSetBusy) return;
+    const target = pendingDeleteSet;
+    setDeletingSetBusy(true);
+    try {
+      const remaining = practiceSets.filter((ps) => ps.id !== target.id);
+      const nextActiveId =
+        activeSetId === target.id || currentSet?.id === target.id
+          ? (remaining[0]?.id ?? null)
+          : activeSetId;
+      await onDeletePracticeSet(target.id);
+      setActiveSetId(nextActiveId);
+      setPendingDeleteSet(null);
+      if (clipboardPacket && currentSet?.id === target.id) {
+        setClipboardPacket(null);
+        setClipboardTargetOrder(null);
+      }
+      showQueueToast(`已删除试卷「${target.title}」`);
+    } catch (e) {
+      setAdaptErr(`删除试卷失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setDeletingSetBusy(false);
+    }
   };
 
   if (previewPrintMode && currentSet) {
@@ -455,6 +537,14 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
               >
                 <Printer className="w-4 h-4" /> A4 排版打印 / 导出 PDF
               </button>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteSet(currentSet)}
+                className="px-3.5 py-2.5 rounded-full bg-errorContainer/85 hover:bg-errorContainer text-onErrorContainer text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable"
+                title="删除当前选中的练习卷"
+              >
+                <Trash2 className="w-4 h-4" /> 删除试卷
+              </button>
             </div>
           </div>
 
@@ -587,6 +677,77 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
                   <div className="text-[11px] text-onSurfaceVariant">
                     科学选拔依据：{item.selectionReason}（IRT 预估答对率 {Math.round(item.expectedPassProb * 100)}%）
                   </div>
+
+                  {(item.question.referenceAnswer || item.variantSolutionMd) && (() => {
+                    const itemKey = `${currentSet.id}_${item.order}_${item.question.id}`;
+                    const isOpen = Boolean(revealedItemKeys[itemKey]);
+                    return (
+                      <div className="rounded-2xl bg-surfaceContainerLowest/80 border border-outlineVariant/40 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRevealedItemKeys((prev) => ({
+                              ...prev,
+                              [itemKey]: !prev[itemKey],
+                            }))
+                          }
+                          aria-expanded={isOpen}
+                          className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-[rgb(var(--fl-block-bg))] transition-colors duration-200 fl-pressable"
+                        >
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-onSurface">
+                            {isOpen ? (
+                              <EyeOff className="w-3.5 h-3.5 text-primary shrink-0" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5 text-primary shrink-0" />
+                            )}
+                            <span>
+                              {isOpen
+                                ? item.variantSolutionMd
+                                  ? '参考答案与变式解析'
+                                  : '参考答案'
+                                : item.variantSolutionMd
+                                  ? '参考答案与变式解析已隐藏'
+                                  : '参考答案已隐藏'}
+                            </span>
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary">
+                            <span>{isOpen ? '收起答案' : '展开答案'}</span>
+                            {isOpen ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </span>
+                        </button>
+                        <div
+                          className={`grid transition-[grid-template-rows,opacity] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                            isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+                          }`}
+                        >
+                          <div className="overflow-hidden min-h-0">
+                            {isOpen && (
+                              <div className="px-3.5 pb-3 pt-2.5 border-t border-outlineVariant/35 space-y-2 text-xs animate-fade-in">
+                                {item.question.referenceAnswer && (
+                                  <div className="flex items-start gap-1.5 font-semibold text-primary">
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                                    <MathContent
+                                      text={`参考答案：${item.question.referenceAnswer}`}
+                                      className="text-xs"
+                                    />
+                                  </div>
+                                )}
+                                {item.variantSolutionMd && (
+                                  <div className="pt-1 border-t border-outlineVariant/25">
+                                    <MathContent text={item.variantSolutionMd} className="text-xs" />
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}
@@ -613,6 +774,73 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
           );
         }}
       />
+
+      {deleteModalMounted &&
+        cachedDeleteSet &&
+        createPortal(
+          <div
+            className={`fixed inset-0 z-[105] bg-black/50 flex items-center justify-center p-4 transition-opacity duration-220 ease-out ${
+              deleteModalVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+            onClick={() => {
+              if (!deletingSetBusy) setPendingDeleteSet(null);
+            }}
+          >
+            <div
+              className={`w-full max-w-sm rounded-3xl bg-surface text-onSurface p-5 shadow-2xl border border-outlineVariant/50 space-y-4 transition-[transform,opacity] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                deleteModalVisible ? 'translate-y-0 scale-100 opacity-100' : 'translate-y-3 scale-95 opacity-0'
+              }`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-errorContainer text-onErrorContainer flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <h3 className="text-sm font-bold">确认删除这份练习卷？</h3>
+                  <p className="text-xs text-onSurfaceVariant leading-relaxed">
+                    将永久删除「<span className="font-semibold text-onSurface">{cachedDeleteSet.title}</span>」
+                    （共 {cachedDeleteSet.items.length} 题），此操作不会影响题库原题与错题本记录。
+                  </p>
+                  {(() => {
+                    const activeCount = variantQueueJobs.filter(
+                      (j) =>
+                        j.variantMeta?.practiceSetId === cachedDeleteSet.id &&
+                        (j.status === 'queued' || j.status === 'running'),
+                    ).length;
+                    if (activeCount <= 0) return null;
+                    return (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-300 font-medium pt-0.5">
+                        该试卷尚有 {activeCount} 个正在排队/改编中的变式任务，删除时将自动一并取消。
+                      </p>
+                    );
+                  })()}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingSetBusy}
+                  onClick={() => setPendingDeleteSet(null)}
+                  className="px-4 py-2 rounded-full bg-[rgb(var(--fl-block-bg))] text-onSurface text-xs font-semibold fl-pressable disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingSetBusy}
+                  onClick={handleConfirmDeletePracticeSet}
+                  className="px-4 py-2 rounded-full bg-error text-onError text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable disabled:opacity-50"
+                >
+                  {deletingSetBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  确认删除
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 };

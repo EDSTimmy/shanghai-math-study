@@ -763,6 +763,37 @@ export function App() {
     }));
   }, []);
 
+  const handleDeletePracticeSet = useCallback(async (practiceSetId: string) => {
+    // 先取消并清理属于该试卷的所有变式改编队列任务，避免残留任务继续写回或产生失效跳转
+    const relatedJobs = queueJobsRef.current.filter(
+      (j) => j.taskKind === 'variant' && j.variantMeta?.practiceSetId === practiceSetId,
+    );
+    if (relatedJobs.length > 0) {
+      for (const j of relatedJobs) {
+        cancelledJobIdsRef.current.add(j.id);
+      }
+      const nextJobs = queueJobsRef.current.filter(
+        (j) => !(j.taskKind === 'variant' && j.variantMeta?.practiceSetId === practiceSetId),
+      );
+      queueJobsRef.current = nextJobs;
+      setQueueJobs(nextJobs);
+    }
+
+    // 串行入队执行数据库删除与内存状态更新，防止与并发变式写入竞态
+    const runDelete = async () => {
+      await repository.deletePracticeSet(practiceSetId);
+      const nextSets = snapshotRef.current.practiceSets.filter((s) => s.id !== practiceSetId);
+      snapshotRef.current = { ...snapshotRef.current, practiceSets: nextSets };
+      setSnapshot((prev) => ({
+        ...prev,
+        practiceSets: prev.practiceSets.filter((s) => s.id !== practiceSetId),
+      }));
+    };
+    const nextChain = practiceWriteChainRef.current.then(runDelete, runDelete);
+    practiceWriteChainRef.current = nextChain;
+    await nextChain;
+  }, []);
+
   /**
    * 串行化写入同构变式改编结果到指定练习卷，彻底防止并发 API 任务几乎同时完成时互相覆盖题项。
    */
@@ -1668,6 +1699,7 @@ export function App() {
         variantQueueJobs={queueJobs.filter((j) => j.taskKind === 'variant')}
         navTargetSet={practiceNavTarget}
         onSavePracticeSet={handleSavePracticeSet}
+        onDeletePracticeSet={handleDeletePracticeSet}
         onEnqueueVariantJobs={handleEnqueueVariantJobs}
         onCancelVariantJob={handleCancelJob}
         onOpenSettings={() => setTab('settings')}
@@ -1682,6 +1714,7 @@ export function App() {
       queueJobs,
       practiceNavTarget,
       handleSavePracticeSet,
+      handleDeletePracticeSet,
       handleEnqueueVariantJobs,
       handleCancelJob,
     ],

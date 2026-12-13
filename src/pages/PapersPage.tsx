@@ -12,6 +12,10 @@ import {
   Edit3,
   Save,
   Plus,
+  Eye,
+  EyeOff,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   KNOWLEDGE_MODULES,
@@ -106,6 +110,12 @@ interface PaperQuestionCardProps {
 
 const PaperQuestionCard = React.memo<PaperQuestionCardProps>(({ q, onEdit }) => {
   const kp = KP_MAP[q.primaryKpId];
+  const [showAnswer, setShowAnswer] = useState(false);
+
+  useEffect(() => {
+    setShowAnswer(false);
+  }, [q.id]);
+
   return (
     <div className="fl-card fl-paper-card p-4 space-y-2.5">
       <div className="flex items-start justify-between gap-2">
@@ -164,9 +174,44 @@ const PaperQuestionCard = React.memo<PaperQuestionCardProps>(({ q, onEdit }) => 
       )}
 
       {q.referenceAnswer && (
-        <div className="rounded-2xl bg-surfaceContainerLowest p-2.5 text-xs flex items-start gap-1.5 border border-outlineVariant/40">
-          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-          <MathContent text={`参考答案：${q.referenceAnswer}`} className="text-xs" />
+        <div className="rounded-2xl bg-surfaceContainerLowest/80 border border-outlineVariant/40 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowAnswer((v) => !v)}
+            aria-expanded={showAnswer}
+            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-[rgb(var(--fl-block-bg))] transition-colors duration-200 fl-pressable"
+          >
+            <span className="inline-flex items-center gap-1.5 font-semibold text-onSurface">
+              {showAnswer ? (
+                <EyeOff className="w-3.5 h-3.5 text-primary shrink-0" />
+              ) : (
+                <Eye className="w-3.5 h-3.5 text-primary shrink-0" />
+              )}
+              <span>{showAnswer ? '参考答案' : '参考答案已隐藏'}</span>
+            </span>
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary">
+              <span>{showAnswer ? '收起答案' : '展开答案'}</span>
+              {showAnswer ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </span>
+          </button>
+          <div
+            className={`grid transition-[grid-template-rows,opacity] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              showAnswer ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+            }`}
+          >
+            <div className="overflow-hidden min-h-0">
+              {showAnswer && (
+                <div className="px-3 pb-2.5 pt-2 border-t border-outlineVariant/35 text-xs flex items-start gap-1.5 animate-fade-in">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                  <MathContent text={`参考答案：${q.referenceAnswer}`} className="text-xs" />
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

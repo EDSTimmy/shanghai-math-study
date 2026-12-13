@@ -1400,6 +1400,17 @@ class MathRepository {
     );
   }
 
+  async deletePracticeSet(practiceSetId: string): Promise<void> {
+    const db = await this.ensureDb();
+    if (!db) {
+      const snap = this.loadFallback();
+      snap.practiceSets = snap.practiceSets.filter((p) => p.id !== practiceSetId);
+      this.saveFallback(snap);
+      return;
+    }
+    await db.execute('DELETE FROM practice_sets WHERE id = $1', [practiceSetId]);
+  }
+
   async restoreSnapshot(snapshot: AppSnapshot): Promise<void> {
     const db = await this.ensureDb();
     if (!db) {
