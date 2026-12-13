@@ -9,6 +9,10 @@ import {
   Loader2,
   RefreshCw,
   SlidersHorizontal,
+  ListPlus,
+  Clock,
+  X,
+  CheckCircle2,
 } from 'lucide-react';
 import {
   ERROR_CAUSES,
@@ -17,8 +21,6 @@ import {
 } from '../data/shanghaiTaxonomy';
 import {
   buildVariantGeneratePrompt,
-  buildVariantVerifyPrompt,
-  SHANGHAI_EXAM_NORMS,
 } from '../data/shanghaiRules';
 import { MistakeRecord, PracticeSetRecord } from '../db/repository';
 import { ScientificProfile } from '../engine/bktDag';
@@ -31,11 +33,15 @@ import {
   AiSettings,
   ClipboardTaskPacket,
   extractAndRepairJson,
-  formatErrorMessage,
   formatSelectionSummary,
   resolveVariantAdaptConfig,
-  runVariantAdaptTask,
 } from '../services/llmService';
+import {
+  AnalysisQueueJob,
+  applyVariantPayloadToPracticeSet,
+  VariantGenPayload,
+  VariantQueueMeta,
+} from '../services/analysisQueue';
 import { verifyEquationHint } from '../services/mathVerifier';
 import { MathContent } from '../components/MathContent';
 import { MathDiagram2D } from '../components/MathDiagram2D';
@@ -52,24 +58,12 @@ interface PracticePageProps {
   questions: QuestionBankItem[];
   mistakes: MistakeRecord[];
   practiceSets: PracticeSetRecord[];
+  variantQueueJobs?: AnalysisQueueJob[];
+  navTargetSet?: { setId: string; nonce: number } | null;
   onSavePracticeSet: (ps: PracticeSetRecord) => Promise<void>;
+  onEnqueueVariantJobs?: (items: VariantQueueMeta[]) => void;
+  onCancelVariantJob?: (jobId: string) => void;
   onOpenSettings?: () => void;
-}
-
-interface VariantGenPayload {
-  variant_stem_latex: string;
-  q_type?: 'fill_blank' | 'single_choice' | 'solution';
-  options?: string[];
-  solution_md: string;
-  final_answer: string;
-  math_check_expr?: string;
-}
-
-interface VariantVerifyPayload {
-  is_well_posed: boolean;
-  independent_answer: string;
-  matches_claimed: boolean;
-  issues?: string;
 }
 
 const PracticePageInner: React.FC<PracticePageProps> = ({
@@ -78,7 +72,11 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
   questions,
   mistakes,
   practiceSets,
+  variantQueueJobs = [],
+  navTargetSet = null,
   onSavePracticeSet,
+  onEnqueueVariantJobs,
+  onCancelVariantJob,
   onOpenSettings,
 }) => {
   const variantCfg = useMemo(() => resolveVariantAdaptConfig(aiSettings), [aiSettings]);
@@ -89,10 +87,20 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
   const [selectedModules, setSelectedModules] = useState<string[]>([]);
   const [customTitle, setCustomTitle] = useState('');
 
-  const [currentSet, setCurrentSet] = useState<PracticeSetRecord | null>(practiceSets[0] ?? null);
+  const [activeSetId, setActiveSetId] = useState<string | null>(practiceSets[0]?.id ?? null);
+  const currentSet = useMemo(
+    () => practiceSets.find((ps) => ps.id === activeSetId) ?? practiceSets[0] ?? null,
+    [practiceSets, activeSetId],
+  );
   const [previewPrintMode, setPreviewPrintMode] = useState(false);
   const previewPrintRef = useRef(false);
   previewPrintRef.current = previewPrintMode;
+
+  useEffect(() => {
+    if (!navTargetSet) return;
+    setActiveSetId(navTargetSet.setId);
+    setPreviewPrintMode(false);
+  }, [navTargetSet]);
 
   useEffect(() => {
     return registerBackHandler(80, () => {
@@ -104,11 +112,47 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
     });
   }, []);
 
-  const [adaptingOrder, setAdaptingOrder] = useState<number | null>(null);
-  const [adaptMsg, setAdaptMsg] = useState('');
+  const [queueToast, setQueueToast] = useState('');
   const [adaptErr, setAdaptErr] = useState('');
   const [clipboardPacket, setClipboardPacket] = useState<ClipboardTaskPacket | null>(null);
   const [clipboardTargetOrder, setClipboardTargetOrder] = useState<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showQueueToast = (msg: string) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setQueueToast(msg);
+    toastTimerRef.current = window.setTimeout(() => setQueueToast(''), 2800);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // 当前练习卷各题号的实时队列状态（排队序号 / 改编中）
+  const activeJobByOrder = useMemo(() => {
+    const map = new Map<number, { job: AnalysisQueueJob; queuePosition?: number }>();
+    if (!currentSet) return map;
+    const queuedList = variantQueueJobs.filter((j) => j.status === 'queued');
+    for (const j of variantQueueJobs) {
+      if (j.variantMeta?.practiceSetId !== currentSet.id) continue;
+      if (j.status !== 'running' && j.status !== 'queued') continue;
+      const qIdx = j.status === 'queued' ? queuedList.findIndex((x) => x.id === j.id) : -1;
+      map.set(j.variantMeta.itemOrder, {
+        job: j,
+        queuePosition: qIdx >= 0 ? qIdx + 1 : undefined,
+      });
+    }
+    return map;
+  }, [currentSet, variantQueueJobs]);
+
+  const unadaptedIdleItems = useMemo(() => {
+    if (!currentSet) return [];
+    return currentSet.items.filter(
+      (it) => !it.isAiVariant && !activeJobByOrder.has(it.order),
+    );
+  }, [currentSet, activeJobByOrder]);
 
   const toggleModule = (modId: string) => {
     setSelectedModules((prev) =>
@@ -141,7 +185,7 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
     };
 
     await onSavePracticeSet(ps);
-    setCurrentSet(ps);
+    setActiveSetId(ps.id);
   };
 
   const applyVariantToSet = async (
@@ -151,50 +195,48 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
     verifyIssues?: string,
   ) => {
     if (!currentSet) return;
-    const updatedItems: SelectedPaperItem[] = currentSet.items.map((item) => {
-      if (item.order !== targetOrder) return item;
-      return {
-        ...item,
-        isAiVariant: true,
-        verifiedStatus,
-        variantSolutionMd: `${variant.solution_md}\n\n${verifyIssues ? `> 独立核验日志：${verifyIssues}` : ''}`,
-        question: {
-          ...item.question,
-          id: `${item.question.id}_var_${Date.now()}`,
-          stemLatex: variant.variant_stem_latex,
-          qType: variant.q_type || item.question.qType,
-          options: variant.options ?? item.question.options,
-          referenceAnswer: variant.final_answer,
-          figures: [], // 变式题数值改变时自动解绑旧图，防图文错位
-        },
-      };
-    });
-
-    const updatedSet: PracticeSetRecord = {
-      ...currentSet,
-      items: updatedItems,
-    };
+    const updatedSet = applyVariantPayloadToPracticeSet(
+      currentSet,
+      targetOrder,
+      variant,
+      verifiedStatus,
+      verifyIssues,
+    );
     await onSavePracticeSet(updatedSet);
-    setCurrentSet(updatedSet);
   };
 
-  const handleAdaptVariant = async (item: SelectedPaperItem) => {
-    if (!currentSet) return;
-    setAdaptErr('');
+  const buildVariantMetaForItem = (item: SelectedPaperItem): VariantQueueMeta => {
     const kpName = KP_MAP[item.question.primaryKpId]?.name ?? item.question.primaryKpId;
     const relatedMistake = mistakes.find((m) => m.primaryKpId === item.question.primaryKpId);
     const errorFocus = relatedMistake
       ? ERROR_CAUSES[relatedMistake.errorCause].label
       : '薄弱环节综合巩固';
-
-    const genPrompt = buildVariantGeneratePrompt(
-      item.question.stemLatex,
+    return {
+      practiceSetId: currentSet!.id,
+      practiceSetTitle: currentSet!.title,
+      itemOrder: item.order,
+      originalQuestionId: item.question.id,
+      kpId: item.question.primaryKpId,
       kpName,
-      item.question.difficulty,
+      difficulty: item.question.difficulty,
       errorFocus,
-    );
+      originalStemLatex: item.question.stemLatex,
+      enableIndependentVerify: variantCfg.enableIndependentVerify,
+    };
+  };
+
+  const handleAdaptVariant = (item: SelectedPaperItem) => {
+    if (!currentSet) return;
+    setAdaptErr('');
+    const meta = buildVariantMetaForItem(item);
 
     if (variantCfg.provider === 'clipboard') {
+      const genPrompt = buildVariantGeneratePrompt(
+        meta.originalStemLatex,
+        meta.kpName,
+        meta.difficulty,
+        meta.errorFocus,
+      );
       setClipboardTargetOrder(item.order);
       setClipboardPacket({
         title: `第 ${item.order} 题 · 生成同构变式`,
@@ -204,63 +246,30 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
       return;
     }
 
-    setAdaptingOrder(item.order);
-    try {
-      const totalSteps = variantCfg.enableIndependentVerify ? 2 : 1;
-      setAdaptMsg(
-        `第 ${item.order} 题 [1/${totalSteps}] 正在调用 ${variantSummary.fullText} 生成同构变式题...`,
-      );
-      const { data: genData } = await runVariantAdaptTask<VariantGenPayload>({
-        settings: aiSettings,
-        config: variantCfg,
-        promptText: genPrompt,
-        systemInstruction: SHANGHAI_EXAM_NORMS,
-      });
+    onEnqueueVariantJobs?.([meta]);
+    showQueueToast(
+      `第 ${item.order} 题已加入改编队列（${variantSummary.fullText}），可继续点选其它题或切换板块`,
+    );
+  };
 
-      const localCheck = verifyEquationHint(genData.math_check_expr);
-      if (variantCfg.enableIndependentVerify) {
-        setAdaptMsg(
-          `第 ${item.order} 题 [2/2] 启动独立上下文重做（${variantSummary.modelLabel}）与端侧双重验算...`,
-        );
-        const verifyPrompt = buildVariantVerifyPrompt(
-          genData.variant_stem_latex,
-          genData.final_answer,
-        );
-        const { data: verifyData } = await runVariantAdaptTask<VariantVerifyPayload>({
-          settings: aiSettings,
-          config: variantCfg,
-          promptText: verifyPrompt,
-        });
-
-        const passed =
-          verifyData.is_well_posed &&
-          verifyData.matches_claimed &&
-          localCheck.status !== 'mismatch';
-
-        await applyVariantToSet(
-          item.order,
-          genData,
-          passed ? 'verified' : 'unverified',
-          passed
-            ? `独立重做答案一致 (${verifyData.independent_answer})；${localCheck.detail}`
-            : `核验发现疑问：${verifyData.issues || localCheck.detail}`,
-        );
-      } else {
-        const passed = localCheck.status === 'verified';
-        await applyVariantToSet(
-          item.order,
-          genData,
-          passed ? 'verified' : 'pending',
-          `已按设置跳过独立重做（${variantSummary.fullText}）；${localCheck.detail}`,
-        );
-      }
-      setAdaptMsg('');
-    } catch (err) {
-      setAdaptMsg('');
-      setAdaptErr(formatErrorMessage(err));
-    } finally {
-      setAdaptingOrder(null);
+  const handleBatchEnqueueUnadapted = () => {
+    if (!currentSet) return;
+    setAdaptErr('');
+    if (variantCfg.provider === 'clipboard') {
+      setAdaptErr('当前变式模型为「半自动剪贴板」模式，请逐题点击「AI 同构变式改编」手动复制回填，或在「设置」中切换为直连 API / 本机服务以支持批量入队。');
+      return;
     }
+    const targets = unadaptedIdleItems;
+    if (targets.length === 0) {
+      showQueueToast('当前试卷所有题目均已完成变式改编或已在队列中');
+      return;
+    }
+    onEnqueueVariantJobs?.(targets.map((it) => buildVariantMetaForItem(it)));
+    showQueueToast(
+      `已将 ${targets.length} 道未改编题目批量加入队列（${
+        variantCfg.provider === 'antigravity' ? 'Antigravity FIFO 队列' : 'API 并发改编'
+      }），可在顶部队列面板调序或取消`,
+    );
   };
 
   if (previewPrintMode && currentSet) {
@@ -381,15 +390,15 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
           </div>
         </div>
 
-        {adaptMsg && (
-          <div className="rounded-2xl bg-primaryContainer text-onPrimaryContainer p-3 text-xs flex items-center gap-2">
-            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-            <span>{adaptMsg}</span>
+        {queueToast && (
+          <div className="rounded-2xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 px-3.5 py-2.5 text-xs font-medium flex items-center gap-2 animate-fade-in">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{queueToast}</span>
           </div>
         )}
 
         {adaptErr && (
-          <div className="rounded-2xl bg-errorContainer text-onErrorContainer p-3 text-xs">{adaptErr}</div>
+          <div className="rounded-2xl bg-errorContainer text-onErrorContainer p-3 text-xs animate-fade-in">{adaptErr}</div>
         )}
       </div>
 
@@ -403,8 +412,7 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
           }))}
           activeId={currentSet?.id ?? practiceSets[0].id}
           onSelect={(id) => {
-            const found = practiceSets.find((x) => x.id === id);
-            if (found) setCurrentSet(found);
+            setActiveSetId(id);
           }}
         />
       )}
@@ -425,19 +433,38 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => setPreviewPrintMode(true)}
-              className="shrink-0 px-4 py-2.5 rounded-full bg-primary text-onPrimary text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable"
-            >
-              <Printer className="w-4 h-4" /> A4 排版打印 / 导出 PDF
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onEnqueueVariantJobs && (
+                <button
+                  type="button"
+                  disabled={unadaptedIdleItems.length === 0}
+                  onClick={handleBatchEnqueueUnadapted}
+                  className="px-4 py-2.5 rounded-full bg-secondaryContainer text-onSecondaryContainer hover:brightness-95 text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable disabled:opacity-45"
+                  title="将当前试卷全部尚未改编的题目一键加入后台改编队列"
+                >
+                  <ListPlus className="w-4 h-4" />
+                  {unadaptedIdleItems.length > 0
+                    ? `全卷未改题入队 (${unadaptedIdleItems.length})`
+                    : '全卷均已改/在队'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setPreviewPrintMode(true)}
+                className="px-4 py-2.5 rounded-full bg-primary text-onPrimary text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable"
+              >
+                <Printer className="w-4 h-4" /> A4 排版打印 / 导出 PDF
+              </button>
+            </div>
           </div>
 
           <div className="space-y-3">
             {currentSet.items.map((item) => {
               const kp = KP_MAP[item.question.primaryKpId];
-              const isAdapting = adaptingOrder === item.order;
+              const activeEntry = activeJobByOrder.get(item.order);
+              const activeJob = activeEntry?.job;
+              const isRunning = activeJob?.status === 'running';
+              const isQueued = activeJob?.status === 'queued';
               return (
                 <div
                   key={`${item.order}_${item.question.id}`}
@@ -475,16 +502,58 @@ const PracticePageInner: React.FC<PracticePageProps> = ({
                       )}
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={isAdapting}
-                      onClick={() => handleAdaptVariant(item)}
-                      className="px-3 py-1.5 rounded-xl bg-surfaceContainerHigh hover:bg-primaryContainer text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isAdapting ? 'animate-spin' : ''}`} />
-                      {isAdapting ? '改编与验算中...' : 'AI 同构变式改编'}
-                    </button>
+                    {isRunning && activeJob ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="px-3 py-1.5 rounded-xl bg-primaryContainer text-onPrimaryContainer text-xs font-semibold inline-flex items-center gap-1.5">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          改编与验算中...
+                        </span>
+                        {onCancelVariantJob && (
+                          <button
+                            type="button"
+                            onClick={() => onCancelVariantJob(activeJob.id)}
+                            className="p-1.5 rounded-xl bg-errorContainer text-onErrorContainer hover:brightness-95 fl-pressable"
+                            title="取消本题改编"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ) : isQueued && activeJob ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="px-3 py-1.5 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300 text-xs font-semibold inline-flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5" />
+                          排队中 #{activeEntry?.queuePosition ?? 1}
+                        </span>
+                        {onCancelVariantJob && (
+                          <button
+                            type="button"
+                            onClick={() => onCancelVariantJob(activeJob.id)}
+                            className="p-1.5 rounded-xl bg-errorContainer text-onErrorContainer hover:brightness-95 fl-pressable"
+                            title="移出排队队列"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleAdaptVariant(item)}
+                        className="px-3 py-1.5 rounded-xl bg-surfaceContainerHigh hover:bg-primaryContainer text-xs font-semibold inline-flex items-center gap-1.5 fl-pressable"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        {item.isAiVariant ? '再次变式入队' : 'AI 同构变式改编'}
+                      </button>
+                    )}
                   </div>
+
+                  {isRunning && activeJob?.progressText && (
+                    <div className="rounded-xl bg-primaryContainer/40 px-3 py-1.5 text-[11px] text-primary font-medium flex items-center gap-1.5 animate-fade-in">
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      <span className="truncate">{activeJob.progressText}</span>
+                    </div>
+                  )}
 
                   <MathContent text={item.question.stemLatex} />
 

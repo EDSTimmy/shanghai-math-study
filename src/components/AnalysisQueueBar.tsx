@@ -35,6 +35,7 @@ export interface AnalysisQueueBarProps {
   onRetryJob: (job: AnalysisQueueJob) => void;
   onFallbackClipboardJob: (job: AnalysisQueueJob) => void;
   onOpenMistake: (mistakeId: string) => void;
+  onOpenPracticeSet?: (practiceSetId: string) => void;
   onClearFinished: () => void;
   onDismissFallbackTask: () => void;
   onNavigateTab?: (tab: 'dashboard' | 'papers' | 'mistakes' | 'chat' | 'practice' | 'settings') => void;
@@ -82,6 +83,7 @@ export function AnalysisQueueBar({
   onRetryJob,
   onFallbackClipboardJob,
   onOpenMistake,
+  onOpenPracticeSet,
   onClearFinished,
   onDismissFallbackTask,
   onNavigateTab,
@@ -194,7 +196,28 @@ export function AnalysisQueueBar({
   };
 
   const leadActiveJob = runningJobs[0] ?? queuedJobs[0] ?? null;
-  const latestCompletedJob = finishedJobs.find((j) => j.status === 'completed' && j.resultMistakeId) ?? null;
+  const latestCompletedJob =
+    finishedJobs.find(
+      (j) =>
+        j.status === 'completed' &&
+        (Boolean(j.resultMistakeId) ||
+          (j.taskKind === 'variant' && Boolean(j.variantMeta?.practiceSetId))),
+    ) ?? null;
+
+  const hasMistakeJobs = jobs.some((j) => (j.taskKind ?? 'mistake') === 'mistake');
+  const hasVariantJobs = jobs.some((j) => j.taskKind === 'variant');
+  const queueTitlePrefix =
+    hasVariantJobs && !hasMistakeJobs
+      ? '变式改编队列'
+      : hasVariantJobs && hasMistakeJobs
+        ? 'AI 任务队列'
+        : '解析队列';
+  const drawerHeading =
+    hasVariantJobs && !hasMistakeJobs
+      ? '组卷变式改编队列'
+      : hasVariantJobs && hasMistakeJobs
+        ? '错题解析与变式改编队列'
+        : '错题解析队列';
 
   const hasFallbackBanner = Boolean(fallbackTask && fallbackTask.status !== 'idle');
   if (jobs.length === 0 && !hasFallbackBanner) {
@@ -219,7 +242,7 @@ export function AnalysisQueueBar({
         summary.queuedCount > 0 ? `排队 ${summary.queuedCount}` : null,
         summary.completedCount > 0 ? `已完成 ${summary.completedCount}` : null,
       ].filter(Boolean);
-      headline = `解析队列 · ${parts.join(' · ')}`;
+      headline = `${queueTitlePrefix} · ${parts.join(' · ')}`;
       if (leadActiveJob) {
         const eff = leadActiveJob.effortLabel ? `(${leadActiveJob.effortLabel})` : '';
         subline = `${leadActiveJob.modelLabel}${eff} · ${getJobDurationLabel(leadActiveJob, now)} · ${getJobStemSubtitle(leadActiveJob)}`;
@@ -228,7 +251,7 @@ export function AnalysisQueueBar({
       containerCls =
         'bg-amber-50/95 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800/80 text-amber-950 dark:text-amber-100';
       iconEl = <AlertTriangle size={17} className="text-amber-600 dark:text-amber-400 shrink-0" />;
-      headline = `解析队列 · ${summary.completedCount} 完成 · ${summary.failedCount} 失败`;
+      headline = `${queueTitlePrefix} · ${summary.completedCount} 完成 · ${summary.failedCount} 失败`;
       const firstFailed = finishedJobs.find((j) => j.status === 'failed');
       subline = firstFailed
         ? `${firstFailed.modelLabel} · ${firstFailed.errorMsg || getJobStemSubtitle(firstFailed)}`
@@ -237,7 +260,7 @@ export function AnalysisQueueBar({
       containerCls =
         'bg-emerald-50/95 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/80 text-emerald-950 dark:text-emerald-100';
       iconEl = <CheckCircle2 size={17} className="text-emerald-600 dark:text-emerald-400 shrink-0" />;
-      headline = `解析队列 · ${summary.completedCount} 题已完成${summary.cancelledCount > 0 ? ` · ${summary.cancelledCount} 已取消` : ''}`;
+      headline = `${queueTitlePrefix} · ${summary.completedCount} 题已完成${summary.cancelledCount > 0 ? ` · ${summary.cancelledCount} 已取消` : ''}`;
       subline = latestCompletedJob
         ? `${latestCompletedJob.modelLabel} · ${getJobDurationLabel(latestCompletedJob, now)} · ${getJobStemSubtitle(latestCompletedJob)}`
         : '所有排队任务已结束';
@@ -266,16 +289,24 @@ export function AnalysisQueueBar({
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          {summary.activeCount === 0 && latestCompletedJob?.resultMistakeId && (
+          {summary.activeCount === 0 && latestCompletedJob && (
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                onOpenMistake(latestCompletedJob.resultMistakeId!);
+                if (
+                  latestCompletedJob.taskKind === 'variant' &&
+                  latestCompletedJob.variantMeta?.practiceSetId &&
+                  onOpenPracticeSet
+                ) {
+                  onOpenPracticeSet(latestCompletedJob.variantMeta.practiceSetId);
+                } else if (latestCompletedJob.resultMistakeId) {
+                  onOpenMistake(latestCompletedJob.resultMistakeId);
+                }
               }}
               className="px-2.5 py-1 rounded-full bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 transition"
             >
-              去查看
+              {latestCompletedJob.taskKind === 'variant' ? '查看试卷' : '去查看'}
             </button>
           )}
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/5 dark:bg-white/10 text-[11px] font-semibold">
@@ -355,6 +386,7 @@ export function AnalysisQueueBar({
   };
 
   const renderJobCard = (job: AnalysisQueueJob, queuedIdx?: number) => {
+    const isVariant = job.taskKind === 'variant';
     const isQueued = job.status === 'queued' && typeof queuedIdx === 'number';
     const isRunning = job.status === 'running';
     const isDraggingThis = isQueued && draggingIdx === queuedIdx;
@@ -362,14 +394,20 @@ export function AnalysisQueueBar({
 
     const statusBadge =
       job.status === 'running'
-        ? { text: '解析中', cls: 'bg-sky-100 text-sky-700 dark:bg-sky-900/60 dark:text-sky-300' }
+        ? {
+            text: isVariant ? '改编中' : '解析中',
+            cls: 'bg-sky-100 text-sky-700 dark:bg-sky-900/60 dark:text-sky-300',
+          }
         : job.status === 'queued'
         ? { text: `排队 #${(queuedIdx ?? 0) + 1}`, cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300' }
         : job.status === 'completed'
         ? { text: '已完成', cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300' }
         : job.status === 'cancelled'
         ? { text: '已取消', cls: 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400' }
-        : { text: '解析失败', cls: 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300' };
+        : {
+            text: isVariant ? '改编失败' : '解析失败',
+            cls: 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
+          };
 
     const headlineParts = [
       job.modelLabel,
@@ -412,6 +450,11 @@ export function AnalysisQueueBar({
                 <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${statusBadge.cls}`}>
                   {statusBadge.text}
                 </span>
+                {isVariant && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300">
+                    组卷变式{job.variantMeta?.itemOrder ? ` · 第 ${job.variantMeta.itemOrder} 题` : ''}
+                  </span>
+                )}
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
                   {PROVIDER_BADGE[job.provider]}
                 </span>
@@ -495,10 +538,23 @@ export function AnalysisQueueBar({
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-semibold bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition"
               >
                 <Ban size={12} />
-                取消解析
+                {isVariant ? '取消改编' : '取消解析'}
               </button>
             )}
-            {job.status === 'completed' && job.resultMistakeId && (
+            {job.status === 'completed' && isVariant && job.variantMeta?.practiceSetId && onOpenPracticeSet && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  onOpenPracticeSet(job.variantMeta!.practiceSetId);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-xl text-[11px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition"
+              >
+                <ExternalLink size={12} />
+                去查看试卷
+              </button>
+            )}
+            {job.status === 'completed' && !isVariant && job.resultMistakeId && (
               <button
                 type="button"
                 onClick={() => {
@@ -568,7 +624,7 @@ export function AnalysisQueueBar({
                 <div>
                   <div className="flex items-center gap-2">
                     <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                      错题解析队列
+                      {drawerHeading}
                     </h3>
                     <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-100 dark:bg-sky-900/50 text-sky-700 dark:text-sky-300">
                       共 {summary.total} 项

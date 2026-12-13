@@ -1,5 +1,11 @@
 import { ERROR_CAUSES, ErrorCauseType, KP_MAP } from '../data/shanghaiTaxonomy';
-import { buildNewMistakeRecord, MistakeDiagram, MistakeRecord } from '../db/repository';
+import {
+  buildNewMistakeRecord,
+  MistakeDiagram,
+  MistakeRecord,
+  PracticeSetRecord,
+} from '../db/repository';
+import { SelectedPaperItem } from '../engine/irtPaperBuilder';
 import { MistakeProviderId, normalizeKpId } from '../services/llmService';
 import { evaluateCodeLogsStatus, verifyEquationHint } from '../services/mathVerifier';
 
@@ -26,9 +32,41 @@ export interface QueuedImageInput {
 }
 
 export type QueueJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type QueueTaskKind = 'mistake' | 'variant';
+
+export interface VariantGenPayload {
+  variant_stem_latex: string;
+  q_type?: 'fill_blank' | 'single_choice' | 'solution';
+  options?: string[];
+  solution_md: string;
+  final_answer: string;
+  math_check_expr?: string;
+}
+
+export interface VariantVerifyPayload {
+  is_well_posed: boolean;
+  independent_answer: string;
+  matches_claimed: boolean;
+  issues?: string;
+}
+
+export interface VariantQueueMeta {
+  practiceSetId: string;
+  practiceSetTitle: string;
+  itemOrder: number;
+  originalQuestionId: string;
+  kpId: string;
+  kpName: string;
+  difficulty: number;
+  errorFocus: string;
+  originalStemLatex: string;
+  enableIndependentVerify: boolean;
+}
 
 export interface AnalysisQueueJob {
   id: string;
+  /** 任务类型：错题解析（默认）或组卷 AI 同构变式改编 */
+  taskKind?: QueueTaskKind;
   provider: MistakeProviderId;
   modelId: string;
   modelLabel: string;
@@ -48,6 +86,8 @@ export interface AnalysisQueueJob {
   remoteJobId?: string;
   resultMistakeId?: string;
   resultRecord?: MistakeRecord;
+  /** 仅 taskKind === 'variant' 时携带的组卷题目元信息 */
+  variantMeta?: VariantQueueMeta;
   errorMsg?: string;
   rateLimited?: boolean;
   serviceUnavailable?: boolean;
@@ -220,4 +260,38 @@ export function buildMistakeRecordFromPayload(params: {
   else if (verificationStatus === 'mismatch') statusTags.push('验算提示需复核');
 
   return { record, kpId, kpName, verificationStatus, statusTags };
+}
+
+/**
+ * 纯函数：将 AI 生成的同构变式结果不可变写回指定练习卷的对应题号，确保多并发任务落库互不覆盖。
+ */
+export function applyVariantPayloadToPracticeSet(
+  practiceSet: PracticeSetRecord,
+  targetOrder: number,
+  variant: VariantGenPayload,
+  verifiedStatus: 'verified' | 'pending' | 'unverified',
+  verifyIssues?: string,
+): PracticeSetRecord {
+  const updatedItems: SelectedPaperItem[] = practiceSet.items.map((item) => {
+    if (item.order !== targetOrder) return item;
+    return {
+      ...item,
+      isAiVariant: true,
+      verifiedStatus,
+      variantSolutionMd: `${variant.solution_md}\n\n${verifyIssues ? `> 独立核验日志：${verifyIssues}` : ''}`,
+      question: {
+        ...item.question,
+        id: `${item.question.id}_var_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        stemLatex: variant.variant_stem_latex,
+        qType: variant.q_type || item.question.qType,
+        options: variant.options ?? item.question.options,
+        referenceAnswer: variant.final_answer,
+        figures: [], // 变式题数值改变时自动解绑旧图，防图文错位
+      },
+    };
+  });
+  return {
+    ...practiceSet,
+    items: updatedItems,
+  };
 }

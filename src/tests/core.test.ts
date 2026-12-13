@@ -41,6 +41,7 @@ import {
 } from '../services/llmService';
 import {
   AnalysisQueueJob,
+  applyVariantPayloadToPracticeSet,
   moveQueuedJobByStep,
   reorderQueuedJobs,
   summarizeQueue,
@@ -564,6 +565,8 @@ describe('3D 透视投影、解析字面换行与 2D 对数渲染校验', () => 
     expect(multiBankItem.figures.length).toBe(2);
     expect(multiBankItem.figures[1].caption).toBe('错题原图 2');
 
+    multi.createdAt = legacy.createdAt;
+    multi.updatedAt = legacy.updatedAt;
     const { merged } = mergeSnapshots(
       {
         settings: structuredClone(DEFAULT_APP_SETTINGS),
@@ -1094,5 +1097,99 @@ describe('2D SVG 奇数坐标轴网格修复与变式改编独立配置校验', 
     expect(legacy.provider).toBe('antigravity');
     expect(legacy.model).toBe('claude-sonnet-5-5');
     expect(legacy.effort).toBe('high');
+  });
+
+  it('组卷变式队列支持不可变写回单题且保留其余题目，并与错题任务共用调序/统计引擎', () => {
+    const seed = buildDemoSeedData();
+    const profile = buildScientificProfile(seed.kpStates, seed.mistakes);
+    const { items, report } = buildScientificPracticePaper(seed.questions, profile, {
+      totalCount: 4,
+      includeChallenge: true,
+      preferUnpracticed: true,
+    });
+    const baseSet = {
+      id: 'ps_queue_test',
+      title: '测试练习卷',
+      items,
+      report,
+      createdAt: 1_760_000_000_000,
+    };
+
+    const afterQ1 = applyVariantPayloadToPracticeSet(
+      baseSet,
+      1,
+      {
+        variant_stem_latex: '改编后的第1题：$f(x)=x^3-3x$',
+        solution_md: '规范解析1',
+        final_answer: '2',
+      },
+      'verified',
+      '独立重做答案一致',
+    );
+    const afterQ3 = applyVariantPayloadToPracticeSet(
+      afterQ1,
+      3,
+      {
+        variant_stem_latex: '改编后的第3题：$\\sin x = \\frac{1}{2}$',
+        solution_md: '规范解析3',
+        final_answer: '$\\frac{\\pi}{6}$',
+      },
+      'unverified',
+      '建议复核',
+    );
+
+    expect(afterQ3.items[0].isAiVariant).toBe(true);
+    expect(afterQ3.items[0].verifiedStatus).toBe('verified');
+    expect(afterQ3.items[0].question.stemLatex).toContain('改编后的第1题');
+    expect(afterQ3.items[1].isAiVariant).toBeFalsy();
+    expect(afterQ3.items[2].isAiVariant).toBe(true);
+    expect(afterQ3.items[2].verifiedStatus).toBe('unverified');
+    expect(afterQ3.items[2].question.stemLatex).toContain('改编后的第3题');
+    // 原练习卷未被原地污染
+    expect(baseSet.items[0].isAiVariant).toBeFalsy();
+
+    const makeVarJob = (id: string, order: number, status: AnalysisQueueJob['status']): AnalysisQueueJob => ({
+      id,
+      taskKind: 'variant',
+      provider: 'antigravity',
+      modelId: 'gemini-4-hydrogen',
+      modelLabel: 'Gemini 4 Hydrogen',
+      effort: 'high',
+      effortLabel: 'High',
+      status,
+      createdAt: 1000 + order,
+      stemPreview: `第 ${order} 题`,
+      progressText: '',
+      userNote: '',
+      enableCodeExecution: false,
+      syncToBank: false,
+      images: [],
+      variantMeta: {
+        practiceSetId: baseSet.id,
+        practiceSetTitle: baseSet.title,
+        itemOrder: order,
+        originalQuestionId: `q_${order}`,
+        kpId: 'M03.02',
+        kpName: '函数单调性',
+        difficulty: 3,
+        errorFocus: '综合巩固',
+        originalStemLatex: `原题 ${order}`,
+        enableIndependentVerify: true,
+      },
+    });
+
+    const jobs: AnalysisQueueJob[] = [
+      makeVarJob('v1', 1, 'running'),
+      makeVarJob('v2', 2, 'queued'),
+      makeVarJob('v3', 3, 'queued'),
+      makeVarJob('v4', 4, 'queued'),
+    ];
+    const stats = summarizeQueue(jobs);
+    expect(stats.runningCount).toBe(1);
+    expect(stats.queuedCount).toBe(3);
+    expect(stats.activeCount).toBe(4);
+
+    const topped = moveQueuedJobByStep(jobs, 'v4', 'top');
+    expect(topped.map((j) => j.id)).toEqual(['v1', 'v4', 'v2', 'v3']);
   });
 });

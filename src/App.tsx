@@ -10,7 +10,12 @@ import {
 } from 'lucide-react';
 import appIconUrl from './assets/app-icon.png';
 import { buildDemoSeedData } from './data/demoData';
-import { buildMistakeAnalyzePrompt, SHANGHAI_EXAM_NORMS } from './data/shanghaiRules';
+import {
+  buildMistakeAnalyzePrompt,
+  buildVariantGeneratePrompt,
+  buildVariantVerifyPrompt,
+  SHANGHAI_EXAM_NORMS,
+} from './data/shanghaiRules';
 import { ERROR_CAUSES, KP_MAP } from './data/shanghaiTaxonomy';
 import {
   AppSettingsState,
@@ -70,16 +75,24 @@ import {
   isTauriRuntime,
   MistakeAnalyzeSelection,
   normalizeSelection,
+  resolveVariantAdaptConfig,
   runGeminiTask,
+  runVariantAdaptTask,
+  VariantAdaptConfig,
 } from './services/llmService';
 import {
   AnalysisQueueJob,
   AnalyzedMistakePayload,
+  applyVariantPayloadToPracticeSet,
   buildMistakeRecordFromPayload,
   moveQueuedJobByStep,
   QueuedImageInput,
   reorderQueuedJobs,
+  VariantGenPayload,
+  VariantQueueMeta,
+  VariantVerifyPayload,
 } from './services/analysisQueue';
+import { verifyEquationHint } from './services/mathVerifier';
 
 export type TabId = 'dashboard' | 'papers' | 'mistakes' | 'chat' | 'practice' | 'settings';
 
@@ -119,11 +132,16 @@ export function App() {
   const [mistakeSubpageHidden, setMistakeSubpageHidden] = useState(false);
   const [chatMobileNavVisible, setChatMobileNavVisible] = useState(false);
   const [mistakeNavIntent, setMistakeNavIntent] = useState<MistakeNavIntent | null>(null);
+  const [practiceNavTarget, setPracticeNavTarget] = useState<{ setId: string; nonce: number } | null>(
+    null,
+  );
   const [pendingMistakeForChat, setPendingMistakeForChat] = useState<ChatMistakePayload | null>(null);
   const [queueJobs, setQueueJobs] = useState<AnalysisQueueJob[]>([]);
   const queueJobsRef = useRef<AnalysisQueueJob[]>([]);
   queueJobsRef.current = queueJobs;
   const cancelledJobIdsRef = useRef<Set<string>>(new Set());
+  const localVariantFifoRunningRef = useRef<boolean>(false);
+  const practiceWriteChainRef = useRef<Promise<void>>(Promise.resolve());
   const syncedRemoteMistakeIdsRef = useRef<Set<string>>(new Set());
   const lastDbFingerprintRef = useRef<DbChangeFingerprint | null>(null);
   const lastDbCheckAtRef = useRef<number>(0);
@@ -745,6 +763,52 @@ export function App() {
     }));
   }, []);
 
+  /**
+   * 串行化写入同构变式改编结果到指定练习卷，彻底防止并发 API 任务几乎同时完成时互相覆盖题项。
+   */
+  const applyVariantResultToPracticeSet = useCallback(
+    async (
+      practiceSetId: string,
+      targetOrder: number,
+      variant: VariantGenPayload,
+      verifiedStatus: 'verified' | 'pending' | 'unverified',
+      verifyIssues?: string,
+    ): Promise<boolean> => {
+      let applied = false;
+      const runWrite = async () => {
+        const curSet = snapshotRef.current.practiceSets.find((s) => s.id === practiceSetId);
+        if (!curSet) return;
+        const updatedSet = applyVariantPayloadToPracticeSet(
+          curSet,
+          targetOrder,
+          variant,
+          verifiedStatus,
+          verifyIssues,
+        );
+        await repository.savePracticeSet(updatedSet);
+        const nextSets = snapshotRef.current.practiceSets.map((s) =>
+          s.id === practiceSetId ? updatedSet : s,
+        );
+        snapshotRef.current = { ...snapshotRef.current, practiceSets: nextSets };
+        setSnapshot((prev) => ({
+          ...prev,
+          practiceSets: prev.practiceSets.map((s) => (s.id === practiceSetId ? updatedSet : s)),
+        }));
+        applied = true;
+      };
+      const nextChain = practiceWriteChainRef.current.then(runWrite, runWrite);
+      practiceWriteChainRef.current = nextChain;
+      await nextChain;
+      return applied;
+    },
+    [],
+  );
+
+  const handleOpenPracticeSet = useCallback((practiceSetId: string) => {
+    setPracticeNavTarget({ setId: practiceSetId, nonce: Date.now() + Math.random() });
+    setTab('practice');
+  }, []);
+
   const handleRestoreSnapshot = useCallback(async (snap: AppSnapshot) => {
     await repository.restoreSnapshot(snap);
     setSnapshot(snap);
@@ -892,10 +956,187 @@ export function App() {
     [handleAddMistake],
   );
 
+  const runVariantQueueJob = useCallback(
+    async (job: AnalysisQueueJob) => {
+      const meta = job.variantMeta;
+      if (!meta) return;
+      const aiSettings = snapshotRef.current.settings.ai;
+      const cfg: VariantAdaptConfig = {
+        provider: job.provider,
+        model: job.modelId,
+        effort: job.effort,
+        enableIndependentVerify: meta.enableIndependentVerify,
+        enableCodeExecution: job.enableCodeExecution,
+      };
+      const totalSteps = meta.enableIndependentVerify ? 2 : 1;
+
+      try {
+        setQueueJobs((prev) =>
+          prev.map((x) =>
+            x.id === job.id
+              ? {
+                  ...x,
+                  status: 'running',
+                  startedAt: x.startedAt ?? Date.now(),
+                  progressText: `第 ${meta.itemOrder} 题 [1/${totalSteps}] 正在调用 ${job.modelLabel} 生成同构变式...`,
+                }
+              : x,
+          ),
+        );
+
+        const genPrompt = buildVariantGeneratePrompt(
+          meta.originalStemLatex,
+          meta.kpName,
+          meta.difficulty,
+          meta.errorFocus,
+        );
+        const { data: genData } = await runVariantAdaptTask<VariantGenPayload>({
+          settings: aiSettings,
+          config: cfg,
+          promptText: genPrompt,
+          systemInstruction: SHANGHAI_EXAM_NORMS,
+        });
+
+        if (cancelledJobIdsRef.current.has(job.id)) return;
+
+        const localCheck = verifyEquationHint(genData.math_check_expr);
+        let verifiedStatus: 'verified' | 'pending' | 'unverified' = 'pending';
+        let verifyNote = '';
+
+        if (meta.enableIndependentVerify) {
+          setQueueJobs((prev) =>
+            prev.map((x) =>
+              x.id === job.id
+                ? {
+                    ...x,
+                    progressText: `第 ${meta.itemOrder} 题 [2/2] 独立上下文重做与端侧双重验算中...`,
+                  }
+                : x,
+            ),
+          );
+          const verifyPrompt = buildVariantVerifyPrompt(
+            genData.variant_stem_latex,
+            genData.final_answer,
+          );
+          const { data: verifyData } = await runVariantAdaptTask<VariantVerifyPayload>({
+            settings: aiSettings,
+            config: cfg,
+            promptText: verifyPrompt,
+          });
+          if (cancelledJobIdsRef.current.has(job.id)) return;
+
+          const passed =
+            verifyData.is_well_posed &&
+            verifyData.matches_claimed &&
+            localCheck.status !== 'mismatch';
+          verifiedStatus = passed ? 'verified' : 'unverified';
+          verifyNote = passed
+            ? `独立重做答案一致 (${verifyData.independent_answer})；${localCheck.detail}`
+            : `核验发现疑问：${verifyData.issues || localCheck.detail}`;
+        } else {
+          verifiedStatus = localCheck.status === 'verified' ? 'verified' : 'pending';
+          verifyNote = `已按设置跳过独立重做（${job.modelLabel}）；${localCheck.detail}`;
+        }
+
+        if (cancelledJobIdsRef.current.has(job.id)) return;
+
+        await applyVariantResultToPracticeSet(
+          meta.practiceSetId,
+          meta.itemOrder,
+          genData,
+          verifiedStatus,
+          verifyNote,
+        );
+
+        if (cancelledJobIdsRef.current.has(job.id)) return;
+
+        setQueueJobs((prev) =>
+          prev.map((x) =>
+            x.id === job.id
+              ? {
+                  ...x,
+                  status: 'completed',
+                  finishedAt: Date.now(),
+                  stemPreview: extractStemPreview(genData.variant_stem_latex, 64) || x.stemPreview,
+                  progressText:
+                    verifiedStatus === 'verified'
+                      ? `第 ${meta.itemOrder} 题变式改编完成 · 已双重验算`
+                      : `第 ${meta.itemOrder} 题变式改编完成 · 建议人工复核`,
+                }
+              : x,
+          ),
+        );
+      } catch (err) {
+        if (cancelledJobIdsRef.current.has(job.id)) return;
+        const msg = formatErrorMessage(err);
+        setQueueJobs((prev) =>
+          prev.map((x) =>
+            x.id === job.id
+              ? {
+                  ...x,
+                  status: 'failed',
+                  finishedAt: Date.now(),
+                  errorMsg: msg,
+                  rateLimited: msg.startsWith('RATE_LIMITED:'),
+                  serviceUnavailable: msg.startsWith('SERVICE_UNAVAILABLE:'),
+                  progressText: `第 ${meta.itemOrder} 题改编失败`,
+                }
+              : x,
+          ),
+        );
+      }
+    },
+    [applyVariantResultToPracticeSet],
+  );
+
+  /**
+   * Antigravity 本机服务的组卷变式 FIFO 消费者：每次取队首 queued 变式任务执行，实时响应用户拖拽与上下调序。
+   */
+  const drainLocalVariantFifoQueue = useCallback(async () => {
+    if (localVariantFifoRunningRef.current) return;
+    localVariantFifoRunningRef.current = true;
+    try {
+      while (true) {
+        const nextJob = queueJobsRef.current.find(
+          (j) =>
+            j.taskKind === 'variant' &&
+            j.provider === 'antigravity' &&
+            j.status === 'queued' &&
+            !cancelledJobIdsRef.current.has(j.id),
+        );
+        if (!nextJob) break;
+        await runVariantQueueJob(nextJob);
+      }
+    } finally {
+      localVariantFifoRunningRef.current = false;
+      const stillQueued = queueJobsRef.current.some(
+        (j) =>
+          j.taskKind === 'variant' &&
+          j.provider === 'antigravity' &&
+          j.status === 'queued' &&
+          !cancelledJobIdsRef.current.has(j.id),
+      );
+      if (stillQueued) {
+        window.setTimeout(() => void drainLocalVariantFifoQueue(), 50);
+      }
+    }
+  }, [runVariantQueueJob]);
+
   const enqueueNewJobObject = useCallback(
     async (job: AnalysisQueueJob) => {
       cancelledJobIdsRef.current.delete(job.id);
-      setQueueJobs((prev) => [...prev, job]);
+      const nextJobs = [...queueJobsRef.current, job];
+      queueJobsRef.current = nextJobs;
+      setQueueJobs(nextJobs);
+
+      if (job.taskKind === 'variant') {
+        if (job.provider === 'api' || job.provider === 'deepseek') {
+          void runVariantQueueJob(job);
+        } else if (job.provider === 'antigravity') {
+          void drainLocalVariantFifoQueue();
+        }
+        return;
+      }
 
       if (job.provider === 'api' || job.provider === 'deepseek') {
         void runLocalApiQueueJob(job);
@@ -942,7 +1183,56 @@ export function App() {
         }
       }
     },
-    [runLocalApiQueueJob],
+    [runLocalApiQueueJob, runVariantQueueJob, drainLocalVariantFifoQueue],
+  );
+
+  const handleEnqueueVariantJobs = useCallback(
+    (inputs: VariantQueueMeta[]) => {
+      if (inputs.length === 0) return;
+      const aiSettings = snapshotRef.current.settings.ai;
+      const cfg = resolveVariantAdaptConfig(aiSettings);
+      if (cfg.provider === 'clipboard') return;
+      const summary = formatSelectionSummary(cfg);
+      const isAgy = cfg.provider === 'antigravity';
+
+      for (let i = 0; i < inputs.length; i++) {
+        const meta = inputs[i];
+        // 防重复：同一份练习卷同一题号若已在队列中或正在改编，跳过
+        const dup = queueJobsRef.current.some(
+          (j) =>
+            j.taskKind === 'variant' &&
+            (j.status === 'queued' || j.status === 'running') &&
+            j.variantMeta?.practiceSetId === meta.practiceSetId &&
+            j.variantMeta?.itemOrder === meta.itemOrder,
+        );
+        if (dup) continue;
+
+        const now = Date.now() + i;
+        const job: AnalysisQueueJob = {
+          id: `vjob_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          taskKind: 'variant',
+          provider: cfg.provider,
+          modelId: cfg.model,
+          modelLabel: summary.modelLabel,
+          effort: cfg.effort,
+          effortLabel: summary.effortLabel,
+          status: isAgy ? 'queued' : 'running',
+          createdAt: now,
+          startedAt: isAgy ? undefined : now,
+          stemPreview: `第 ${meta.itemOrder} 题 · ${extractStemPreview(meta.originalStemLatex, 56)}`,
+          progressText: isAgy
+            ? `排队等待本机 Antigravity FIFO 改编（第 ${meta.itemOrder} 题）...`
+            : `第 ${meta.itemOrder} 题 [1/${meta.enableIndependentVerify ? 2 : 1}] 正在并发调用 ${summary.modelLabel} 生成变式...`,
+          userNote: '',
+          enableCodeExecution: cfg.enableCodeExecution,
+          syncToBank: false,
+          images: [],
+          variantMeta: meta,
+        };
+        void enqueueNewJobObject(job);
+      }
+    },
+    [enqueueNewJobObject],
   );
 
   const handleEnqueueMistakeJob = useCallback(
@@ -999,7 +1289,9 @@ export function App() {
     () =>
       queueJobs.some(
         (j) =>
-          j.provider === 'antigravity' && (j.status === 'queued' || j.status === 'running'),
+          (j.taskKind ?? 'mistake') === 'mistake' &&
+          j.provider === 'antigravity' &&
+          (j.status === 'queued' || j.status === 'running'),
       ),
     [queueJobs],
   );
@@ -1023,7 +1315,7 @@ export function App() {
         let needDesktopReload = false;
 
         for (const j of queueJobsRef.current) {
-          if (j.provider !== 'antigravity') continue;
+          if ((j.taskKind ?? 'mistake') !== 'mistake' || j.provider !== 'antigravity') continue;
           const r = remoteMap.get(j.remoteJobId ?? j.id);
           if (!r) continue;
           if (r.status === 'completed' && r.record && typeof r.record === 'object') {
@@ -1043,7 +1335,7 @@ export function App() {
 
         setQueueJobs((prev) =>
           prev.map((j) => {
-            if (j.provider !== 'antigravity') return j;
+            if ((j.taskKind ?? 'mistake') !== 'mistake' || j.provider !== 'antigravity') return j;
             const r = remoteMap.get(j.remoteJobId ?? j.id);
             if (!r) return j;
             if (cancelledJobIdsRef.current.has(j.id) && r.status !== 'completed') {
@@ -1101,12 +1393,12 @@ export function App() {
               ...j,
               status: 'cancelled',
               finishedAt: Date.now(),
-              progressText: '已取消解析',
+              progressText: j.taskKind === 'variant' ? '已取消变式改编' : '已取消解析',
             }
           : j,
       ),
     );
-    if (target?.provider === 'antigravity') {
+    if (target && (target.taskKind ?? 'mistake') === 'mistake' && target.provider === 'antigravity') {
       void antigravityBridgeApi.cancelJob(
         snapshotRef.current.settings.ai,
         target.remoteJobId ?? target.id,
@@ -1116,7 +1408,12 @@ export function App() {
 
   const syncRemoteAgyOrder = useCallback((nextJobs: AnalysisQueueJob[]) => {
     const orderedIds = nextJobs
-      .filter((j) => j.provider === 'antigravity' && j.status === 'queued')
+      .filter(
+        (j) =>
+          (j.taskKind ?? 'mistake') === 'mistake' &&
+          j.provider === 'antigravity' &&
+          j.status === 'queued',
+      )
       .map((j) => j.remoteJobId ?? j.id);
     if (orderedIds.length > 0) {
       void antigravityBridgeApi.reorderJobs(snapshotRef.current.settings.ai, orderedIds);
@@ -1126,6 +1423,7 @@ export function App() {
   const handleMoveJob = useCallback(
     (jobId: string, action: 'up' | 'down' | 'top') => {
       const next = moveQueuedJobByStep(queueJobsRef.current, jobId, action);
+      queueJobsRef.current = next;
       setQueueJobs(next);
       syncRemoteAgyOrder(next);
     },
@@ -1135,6 +1433,7 @@ export function App() {
   const handleReorderQueued = useCallback(
     (fromIdx: number, toIdx: number) => {
       const next = reorderQueuedJobs(queueJobsRef.current, fromIdx, toIdx);
+      queueJobsRef.current = next;
       setQueueJobs(next);
       syncRemoteAgyOrder(next);
     },
@@ -1144,9 +1443,10 @@ export function App() {
   const handleRetryJob = useCallback(
     (oldJob: AnalysisQueueJob) => {
       const isAgy = oldJob.provider === 'antigravity';
+      const isVariant = oldJob.taskKind === 'variant';
       const newJob: AnalysisQueueJob = {
         ...oldJob,
-        id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: `${isVariant ? 'vjob' : 'job'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         status: isAgy ? 'queued' : 'running',
         createdAt: Date.now(),
         startedAt: isAgy ? undefined : Date.now(),
@@ -1157,11 +1457,17 @@ export function App() {
         remoteJobId: undefined,
         resultMistakeId: undefined,
         resultRecord: undefined,
-        progressText: isAgy
-          ? '正在重新发送到电脑端队列...'
-          : `正在重新并发调用 ${oldJob.modelLabel} 解析...`,
+        progressText: isVariant
+          ? isAgy
+            ? `重新排队等待本机 Antigravity 改编（第 ${oldJob.variantMeta?.itemOrder ?? ''} 题）...`
+            : `正在重新并发调用 ${oldJob.modelLabel} 生成变式...`
+          : isAgy
+            ? '正在重新发送到电脑端队列...'
+            : `正在重新并发调用 ${oldJob.modelLabel} 解析...`,
       };
-      setQueueJobs((prev) => prev.filter((x) => x.id !== oldJob.id));
+      const filtered = queueJobsRef.current.filter((x) => x.id !== oldJob.id);
+      queueJobsRef.current = filtered;
+      setQueueJobs(filtered);
       void enqueueNewJobObject(newJob);
     },
     [enqueueNewJobObject],
@@ -1175,6 +1481,19 @@ export function App() {
 
   const clipboardPacketForFallback = useMemo<ClipboardTaskPacket | null>(() => {
     if (!clipboardFallbackJob) return null;
+    if (clipboardFallbackJob.taskKind === 'variant' && clipboardFallbackJob.variantMeta) {
+      const vm = clipboardFallbackJob.variantMeta;
+      return {
+        title: `第 ${vm.itemOrder} 题 · 转用剪贴板完成变式改编`,
+        promptText: buildVariantGeneratePrompt(
+          vm.originalStemLatex,
+          vm.kpName,
+          vm.difficulty,
+          vm.errorFocus,
+        ),
+        attachmentHint: '纯文本任务：点击「一键复制 Prompt」发送给任意 AI，再把返回的 JSON 粘贴回来即可自动写入练习卷。',
+      };
+    }
     const promptText = buildMistakeAnalyzePrompt(
       clipboardFallbackJob.userNote || undefined,
       clipboardFallbackJob.images.length || 1,
@@ -1213,6 +1532,11 @@ export function App() {
   const activeChatSelSummary = useMemo(() => {
     const sel = normalizeSelection(snapshot.settings.ai.lastChatSelection, snapshot.settings.ai);
     return formatSelectionSummary(sel);
+  }, [snapshot.settings.ai]);
+
+  const activeVariantSelSummary = useMemo(() => {
+    const cfg = resolveVariantAdaptConfig(snapshot.settings.ai);
+    return formatSelectionSummary(cfg);
   }, [snapshot.settings.ai]);
 
   const dashboardContent = useMemo(
@@ -1341,7 +1665,11 @@ export function App() {
         questions={snapshot.questions}
         mistakes={snapshot.mistakes}
         practiceSets={snapshot.practiceSets}
+        variantQueueJobs={queueJobs.filter((j) => j.taskKind === 'variant')}
+        navTargetSet={practiceNavTarget}
         onSavePracticeSet={handleSavePracticeSet}
+        onEnqueueVariantJobs={handleEnqueueVariantJobs}
+        onCancelVariantJob={handleCancelJob}
         onOpenSettings={() => setTab('settings')}
       />
     ),
@@ -1351,7 +1679,11 @@ export function App() {
       snapshot.questions,
       snapshot.mistakes,
       snapshot.practiceSets,
+      queueJobs,
+      practiceNavTarget,
       handleSavePracticeSet,
+      handleEnqueueVariantJobs,
+      handleCancelJob,
     ],
   );
 
@@ -1436,7 +1768,11 @@ export function App() {
           expanded={isDesktop && railExpanded}
           canToggle={isDesktop}
           footerLabel={
-            tab === 'chat' ? activeChatSelSummary.providerLabel : activeMistakeSelSummary.providerLabel
+            tab === 'chat'
+              ? activeChatSelSummary.providerLabel
+              : tab === 'practice'
+                ? activeVariantSelSummary.providerLabel
+                : activeMistakeSelSummary.providerLabel
           }
           onToggleExpand={() => setRailExpanded((v) => !v)}
           onSelect={setTab}
@@ -1490,7 +1826,12 @@ export function App() {
                       onClick={() => setTab('settings')}
                       className="px-3 py-1.5 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 hover:bg-[rgb(var(--fl-block-bg))] text-[11px] font-semibold text-onSurfaceVariant shrink-0 fl-pressable max-w-[160px] truncate"
                     >
-                      {(tab === 'chat' ? activeChatSelSummary : activeMistakeSelSummary).modelLabel}
+                      {(tab === 'chat'
+                        ? activeChatSelSummary
+                        : tab === 'practice'
+                          ? activeVariantSelSummary
+                          : activeMistakeSelSummary
+                      ).modelLabel}
                     </button>
                   </div>
                 </header>
@@ -1511,6 +1852,7 @@ export function App() {
               onRetryJob={handleRetryJob}
               onFallbackClipboardJob={(job) => setClipboardFallbackJob(job)}
               onOpenMistake={(mistakeId) => handleNavigateMistakes({ mistakeId })}
+              onOpenPracticeSet={handleOpenPracticeSet}
               onClearFinished={handleClearFinishedJobs}
               onDismissFallbackTask={() => setGlobalTask({ status: 'idle', title: '', detail: '' })}
               onNavigateTab={setTab}
@@ -1571,6 +1913,35 @@ export function App() {
         onSubmitJsonText={async (raw) => {
           if (!clipboardFallbackJob) return;
           const job = clipboardFallbackJob;
+          if (job.taskKind === 'variant' && job.variantMeta) {
+            const vm = job.variantMeta;
+            const parsedVar = extractAndRepairJson<VariantGenPayload>(raw);
+            const localCheck = verifyEquationHint(parsedVar.math_check_expr);
+            await applyVariantResultToPracticeSet(
+              vm.practiceSetId,
+              vm.itemOrder,
+              parsedVar,
+              localCheck.status === 'verified' ? 'verified' : 'pending',
+              `剪贴板兜底回填；${localCheck.detail}`,
+            );
+            setQueueJobs((prev) =>
+              prev.map((x) =>
+                x.id === job.id
+                  ? {
+                      ...x,
+                      status: 'completed',
+                      finishedAt: Date.now(),
+                      stemPreview:
+                        extractStemPreview(parsedVar.variant_stem_latex, 64) || x.stemPreview,
+                      progressText: `第 ${vm.itemOrder} 题剪贴板回填并写入练习卷`,
+                      errorMsg: undefined,
+                    }
+                  : x,
+              ),
+            );
+            setClipboardFallbackJob(null);
+            return;
+          }
           const parsed = extractAndRepairJson<AnalyzedMistakePayload>(raw);
           const { record } = buildMistakeRecordFromPayload({
             payload: parsed,
