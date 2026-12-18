@@ -19,6 +19,7 @@ import {
   resolveDeepSeekReasoningEffort,
 } from '../services/llmService';
 import { ThemePreference } from '../theme/materialYou';
+import type { AnalysisQueueJob } from '../services/analysisQueue';
 
 export interface PaperRecord {
   id: string;
@@ -155,6 +156,7 @@ export const DEFAULT_APP_SETTINGS: AppSettingsState = {
       model: 'gemini-4-hydrogen',
       effort: 'high',
     },
+    /** 「组卷」板块 AI 同构变式改编专用模型与验算配置 */
     variantConfig: {
       provider: 'api',
       model: 'gemini-4-hydrogen',
@@ -162,6 +164,7 @@ export const DEFAULT_APP_SETTINGS: AppSettingsState = {
       enableIndependentVerify: true,
       enableCodeExecution: true,
     },
+    queueHoldMode: false,
   },
   theme: {
     seedId: 'sky',
@@ -755,10 +758,12 @@ export function mistakeToQuestionBankItem(m: MistakeRecord, seqNum = 1): Questio
 }
 
 const STORAGE_FALLBACK_KEY = 'mathstudy_snapshot_v1';
+const PENDING_QUEUE_FALLBACK_KEY = 'mathstudy_pending_queue_v1';
 
 class MathRepository {
   private db: Database | null = null;
   private initPromise: Promise<void> | null = null;
+  private pendingQueueWriteChain: Promise<void> = Promise.resolve();
 
   private async ensureDb(): Promise<Database | null> {
     if (!isTauriRuntime()) return null;
@@ -806,6 +811,12 @@ class MathRepository {
           CREATE TABLE IF NOT EXISTS deleted_mistakes (
             id TEXT PRIMARY KEY,
             deleted_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS pending_queue_jobs (
+            id TEXT PRIMARY KEY,
+            sort_order INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            created_at INTEGER NOT NULL
           );
         `);
         this.db = db;
@@ -858,6 +869,7 @@ class MathRepository {
         deepseekReasoningEffort: dsEffort,
         lastMistakeSelection: fallbackMistakeSel,
         lastChatSelection: fallbackChatSel,
+        queueHoldMode: Boolean(mergedAi.queueHoldMode),
       },
       theme: { ...DEFAULT_APP_SETTINGS.theme, ...(raw?.theme ?? {}) },
     };
@@ -1479,6 +1491,166 @@ class MathRepository {
     const { merged, summary } = mergeSnapshots(local, incoming, options);
     await this.restoreSnapshot(merged);
     return { merged, summary };
+  }
+
+  private getLocalStorageSafe(): Storage | null {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+    if (typeof localStorage !== 'undefined') {
+      return localStorage;
+    }
+    return null;
+  }
+
+  private runPendingQueueOp<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.pendingQueueWriteChain.then(op, op);
+    this.pendingQueueWriteChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private normalizePendingQueueJob(raw: unknown): AnalysisQueueJob | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Partial<AnalysisQueueJob>;
+    if (typeof obj.id !== 'string' || !obj.id.trim()) return null;
+    const hasError = typeof obj.errorMsg === 'string' && obj.errorMsg.trim().length > 0;
+    return {
+      ...(obj as AnalysisQueueJob),
+      status: 'waiting',
+      startedAt: undefined,
+      finishedAt: undefined,
+      progressText: hasError
+        ? obj.progressText || '发送失败 · 已保留本地等待重发'
+        : obj.status === 'waiting' && obj.progressText
+          ? obj.progressText
+          : '已暂存等待发送（可在队列页面调序后点击开始发送解析）',
+    };
+  }
+
+  /**
+   * 独立读取本地暂存待发送队列（不混入 AppSnapshot，避免大图片 base64 污染跨端同步包）。
+   */
+  async loadPendingQueueJobs(): Promise<AnalysisQueueJob[]> {
+    await this.pendingQueueWriteChain.catch(() => undefined);
+    const db = await this.ensureDb();
+    if (!db) {
+      const ls = this.getLocalStorageSafe();
+      if (!ls) return [];
+      try {
+        const raw = ls.getItem(PENDING_QUEUE_FALLBACK_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        const result: AnalysisQueueJob[] = [];
+        for (const item of parsed) {
+          const norm = this.normalizePendingQueueJob(item);
+          if (norm) result.push(norm);
+        }
+        return result;
+      } catch {
+        return [];
+      }
+    }
+
+    const rows = await db.select<Array<{ payload: string }>>(
+      'SELECT payload FROM pending_queue_jobs ORDER BY sort_order ASC, created_at ASC',
+    );
+    const result: AnalysisQueueJob[] = [];
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.payload);
+        const norm = this.normalizePendingQueueJob(parsed);
+        if (norm) result.push(norm);
+      } catch {
+        // 忽略单条损坏的暂存 JSON，防止启动崩溃
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 串行覆盖持久化暂存待发送队列（含顺序索引 sort_order）。
+   */
+  async savePendingQueueJobs(jobs: AnalysisQueueJob[]): Promise<void> {
+    const candidates = jobs.filter(
+      (j) =>
+        j.status === 'waiting' ||
+        (Boolean(j.persistedPending) &&
+          (j.status === 'queued' || j.status === 'running' || j.status === 'failed')),
+    );
+    const seen = new Set<string>();
+    const toPersist: AnalysisQueueJob[] = [];
+    for (const j of candidates) {
+      if (!j?.id || seen.has(j.id)) continue;
+      seen.add(j.id);
+      toPersist.push(j);
+    }
+
+    await this.runPendingQueueOp(async () => {
+      const db = await this.ensureDb();
+      if (!db) {
+        const ls = this.getLocalStorageSafe();
+        if (!ls) return;
+        try {
+          if (toPersist.length === 0) {
+            ls.removeItem(PENDING_QUEUE_FALLBACK_KEY);
+          } else {
+            ls.setItem(PENDING_QUEUE_FALLBACK_KEY, JSON.stringify(toPersist));
+          }
+        } catch {
+          // ignore quota errors
+        }
+        return;
+      }
+
+      await db.execute('DELETE FROM pending_queue_jobs');
+      for (let i = 0; i < toPersist.length; i += 1) {
+        const job = toPersist[i];
+        await db.execute(
+          'INSERT INTO pending_queue_jobs (id, sort_order, payload, created_at) VALUES ($1, $2, $3, $4)',
+          [job.id, i, JSON.stringify(job), job.createdAt || Date.now()],
+        );
+      }
+    });
+  }
+
+  /**
+   * 从本地暂存队列移除指定任务。
+   */
+  async deletePendingQueueJob(jobId: string): Promise<void> {
+    if (!jobId) return;
+    await this.runPendingQueueOp(async () => {
+      const db = await this.ensureDb();
+      if (!db) {
+        const ls = this.getLocalStorageSafe();
+        if (!ls) return;
+        try {
+          const raw = ls.getItem(PENDING_QUEUE_FALLBACK_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) {
+            ls.removeItem(PENDING_QUEUE_FALLBACK_KEY);
+            return;
+          }
+          const remaining = parsed.filter(
+            (item) =>
+              item && typeof item === 'object' && (item as { id?: unknown }).id !== jobId,
+          );
+          if (remaining.length === 0) {
+            ls.removeItem(PENDING_QUEUE_FALLBACK_KEY);
+          } else {
+            ls.setItem(PENDING_QUEUE_FALLBACK_KEY, JSON.stringify(remaining));
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      await db.execute('DELETE FROM pending_queue_jobs WHERE id = $1', [jobId]);
+    });
   }
 }
 

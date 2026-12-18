@@ -18,6 +18,7 @@ import {
   KeyRound,
   Cpu,
   Wand2,
+  PauseCircle,
 } from 'lucide-react';
 import {
   AppSettingsState,
@@ -812,6 +813,50 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
               </div>
             )}
           </div>
+
+          {/* 错题队列等待模式（仅手机端） */}
+          {isMobileApp && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(settings.ai.queueHoldMode)}
+              onClick={() => void updateAi({ queueHoldMode: !settings.ai.queueHoldMode })}
+              className="w-full text-left fl-block p-3.5 flex items-start justify-between gap-3 fl-pressable border border-outlineVariant/30 hover:border-primary/45 transition-colors"
+            >
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <PauseCircle className="w-4 h-4 text-primary shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-onSurface">
+                      队列等待模式（暂存待发）
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                        settings.ai.queueHoldMode
+                          ? 'bg-primaryContainer text-onPrimaryContainer'
+                          : 'bg-[rgb(var(--fl-card-bg))] text-onSurfaceVariant'
+                      }`}
+                    >
+                      {settings.ai.queueHoldMode ? '已开启' : '未开启'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-onSurfaceVariant leading-relaxed">
+                    开启后，录入错题加入队列时先持久化暂存在本地，不会立即联网解析；适合外出连拍攒题后统一调序，在顶部队列页面点击「开始发送解析」再批量发出（关闭开关不会自动发出已暂存错题）。
+                  </p>
+                </div>
+              </div>
+              <span
+                aria-hidden="true"
+                className={`mt-0.5 w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 flex items-center ${
+                  settings.ai.queueHoldMode
+                    ? 'bg-primary justify-end'
+                    : 'bg-outlineVariant/60 justify-start'
+                }`}
+              >
+                <span className="w-5 h-5 rounded-full bg-white shadow-sm" />
+              </span>
+            </button>
+          )}
         </div>
       </PrismGroupedSection>
 

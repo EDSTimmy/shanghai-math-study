@@ -31,7 +31,7 @@ export interface QueuedImageInput {
   dataUrl: string;
 }
 
-export type QueueJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type QueueJobStatus = 'waiting' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type QueueTaskKind = 'mistake' | 'variant';
 
 export interface VariantGenPayload {
@@ -91,10 +91,13 @@ export interface AnalysisQueueJob {
   errorMsg?: string;
   rateLimited?: boolean;
   serviceUnavailable?: boolean;
+  /** 是否已持久化在本地暂存队列中（用于防断网/杀进程丢题及完成后清理） */
+  persistedPending?: boolean;
 }
 
 export interface QueueSummaryStats {
   total: number;
+  waitingCount: number;
   runningCount: number;
   queuedCount: number;
   completedCount: number;
@@ -104,13 +107,15 @@ export interface QueueSummaryStats {
 }
 
 export function summarizeQueue(jobs: AnalysisQueueJob[]): QueueSummaryStats {
+  let waitingCount = 0;
   let runningCount = 0;
   let queuedCount = 0;
   let completedCount = 0;
   let failedCount = 0;
   let cancelledCount = 0;
   for (const j of jobs) {
-    if (j.status === 'running') runningCount += 1;
+    if (j.status === 'waiting') waitingCount += 1;
+    else if (j.status === 'running') runningCount += 1;
     else if (j.status === 'queued') queuedCount += 1;
     else if (j.status === 'completed') completedCount += 1;
     else if (j.status === 'failed') failedCount += 1;
@@ -118,6 +123,7 @@ export function summarizeQueue(jobs: AnalysisQueueJob[]): QueueSummaryStats {
   }
   return {
     total: jobs.length,
+    waitingCount,
     runningCount,
     queuedCount,
     completedCount,
@@ -127,30 +133,52 @@ export function summarizeQueue(jobs: AnalysisQueueJob[]): QueueSummaryStats {
   };
 }
 
+function reorderJobsByStatus(
+  jobs: AnalysisQueueJob[],
+  status: QueueJobStatus,
+  fromIdx: number,
+  toIdx: number,
+): AnalysisQueueJob[] {
+  const subset = jobs.filter((j) => j.status === status);
+  if (
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= subset.length ||
+    toIdx >= subset.length ||
+    fromIdx === toIdx
+  ) {
+    return jobs;
+  }
+  const reordered = [...subset];
+  const [moved] = reordered.splice(fromIdx, 1);
+  reordered.splice(toIdx, 0, moved);
+
+  let ptr = 0;
+  return jobs.map((j) => (j.status === status ? reordered[ptr++] : j));
+}
+
+function moveJobByStepByStatus(
+  jobs: AnalysisQueueJob[],
+  status: QueueJobStatus,
+  jobId: string,
+  action: 'up' | 'down' | 'top',
+): AnalysisQueueJob[] {
+  const subset = jobs.filter((j) => j.status === status);
+  const idx = subset.findIndex((j) => j.id === jobId);
+  if (idx === -1) return jobs;
+  const targetIdx = action === 'top' ? 0 : action === 'up' ? idx - 1 : idx + 1;
+  return reorderJobsByStatus(jobs, status, idx, targetIdx);
+}
+
 /**
- * 仅对处于 `queued`（未开始解析）状态的任务重新排列相对顺序，不打扰运行中或已完成项。
+ * 仅对处于 `queued`（排队待解析）状态的任务重新排列相对顺序，不打扰其它状态项。
  */
 export function reorderQueuedJobs(
   jobs: AnalysisQueueJob[],
   fromQueuedIdx: number,
   toQueuedIdx: number,
 ): AnalysisQueueJob[] {
-  const queued = jobs.filter((j) => j.status === 'queued');
-  if (
-    fromQueuedIdx < 0 ||
-    toQueuedIdx < 0 ||
-    fromQueuedIdx >= queued.length ||
-    toQueuedIdx >= queued.length ||
-    fromQueuedIdx === toQueuedIdx
-  ) {
-    return jobs;
-  }
-  const reordered = [...queued];
-  const [moved] = reordered.splice(fromQueuedIdx, 1);
-  reordered.splice(toQueuedIdx, 0, moved);
-
-  let qPtr = 0;
-  return jobs.map((j) => (j.status === 'queued' ? reordered[qPtr++] : j));
+  return reorderJobsByStatus(jobs, 'queued', fromQueuedIdx, toQueuedIdx);
 }
 
 export function moveQueuedJobByStep(
@@ -158,11 +186,26 @@ export function moveQueuedJobByStep(
   jobId: string,
   action: 'up' | 'down' | 'top',
 ): AnalysisQueueJob[] {
-  const queued = jobs.filter((j) => j.status === 'queued');
-  const idx = queued.findIndex((j) => j.id === jobId);
-  if (idx === -1) return jobs;
-  const targetIdx = action === 'top' ? 0 : action === 'up' ? idx - 1 : idx + 1;
-  return reorderQueuedJobs(jobs, idx, targetIdx);
+  return moveJobByStepByStatus(jobs, 'queued', jobId, action);
+}
+
+/**
+ * 仅对处于 `waiting`（本地暂存待发送）状态的任务重新排列相对顺序，不打扰其它状态项。
+ */
+export function reorderWaitingJobs(
+  jobs: AnalysisQueueJob[],
+  fromWaitingIdx: number,
+  toWaitingIdx: number,
+): AnalysisQueueJob[] {
+  return reorderJobsByStatus(jobs, 'waiting', fromWaitingIdx, toWaitingIdx);
+}
+
+export function moveWaitingJobByStep(
+  jobs: AnalysisQueueJob[],
+  jobId: string,
+  action: 'up' | 'down' | 'top',
+): AnalysisQueueJob[] {
+  return moveJobByStepByStatus(jobs, 'waiting', jobId, action);
 }
 
 export function formatDurationSec(ms: number): string {

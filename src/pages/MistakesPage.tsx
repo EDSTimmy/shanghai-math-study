@@ -267,6 +267,9 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
     [mistakeSelection],
   );
   const confirmStemBeforeSolve = Boolean(aiSettings.confirmStemBeforeSolve);
+  const isQueueHoldActive = Boolean(
+    isMobileApp && aiSettings.queueHoldMode && mistakeSelection.provider !== 'clipboard',
+  );
 
   const updateMistakeSelection = (nextRaw: MistakeAnalyzeSelection) => {
     const next = normalizeSelection(nextRaw, aiSettings, true);
@@ -757,7 +760,9 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
     setPendingOcr(null);
     setUserNote('');
     setQueueToast(
-      `已加入解析队列（${selSummary.modelLabel}${selSummary.effortLabel ? ` · ${selSummary.effortLabel}` : ''}），可继续录入下一道错题`,
+      isQueueHoldActive
+        ? `已暂存至待发送队列（${selSummary.modelLabel}${selSummary.effortLabel ? ` · ${selSummary.effortLabel}` : ''}），可在顶部队列页面点击「开始发送解析」`
+        : `已加入解析队列（${selSummary.modelLabel}${selSummary.effortLabel ? ` · ${selSummary.effortLabel}` : ''}），可继续录入下一道错题`,
     );
     window.setTimeout(() => setQueueToast(''), 2800);
   };
@@ -1369,7 +1374,13 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
                   ) : (
                     <CheckCircle2 className="w-4 h-4" />
                   )}
-                  <span>{busyMsg ? '正在识图...' : '确认题干无误 · 加入解析队列'}</span>
+                  <span>
+                    {busyMsg
+                      ? '正在识图...'
+                      : isQueueHoldActive
+                        ? '确认题干无误 · 暂存到待发送队列'
+                        : '确认题干无误 · 加入解析队列'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -1396,6 +1407,7 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
               onClick={() => {
                 if (
                   confirmStemBeforeSolve &&
+                  !isQueueHoldActive &&
                   uploadImgs.length > 0 &&
                   mistakeSelection.provider !== 'clipboard' &&
                   mistakeSelection.provider !== 'antigravity'
@@ -1418,10 +1430,13 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
                   : mistakeSelection.provider === 'clipboard'
                     ? '剪贴板桥接生成解析'
                     : confirmStemBeforeSolve &&
+                        !isQueueHoldActive &&
                         uploadImgs.length > 0 &&
                         mistakeSelection.provider !== 'antigravity'
                       ? '第 1 步：识别并核对题干'
-                      : '生成上海规范解析 · 加入队列'}
+                      : isQueueHoldActive
+                        ? '暂存到待发送队列'
+                        : '生成上海规范解析 · 加入队列'}
               </span>
             </button>
           )}
@@ -1607,7 +1622,9 @@ const MistakesPageInner: React.FC<MistakesPageProps> = ({
                         <div>
                           <div className="font-semibold text-onSurface">先核对题干再解析</div>
                           <div className="text-[10.5px] text-onSurfaceVariant">
-                            先识图预览，微调绝对值/上下标后再加入队列
+                            {isQueueHoldActive
+                              ? '当前已开启队列等待模式，录入时将直接暂存本地不提前联网识图'
+                              : '先识图预览，微调绝对值/上下标后再加入队列'}
                           </div>
                         </div>
                         <input

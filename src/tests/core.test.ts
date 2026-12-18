@@ -21,6 +21,7 @@ import {
   mistakeToQuestionBankItem,
   normalizeStemFingerprint,
   parseIncomingSyncPayload,
+  repository,
 } from '../db/repository';
 import { extractStemPreview, groupMistakesByKnowledgePoint } from '../utils/mistakeGrouping';
 import {
@@ -43,7 +44,9 @@ import {
   AnalysisQueueJob,
   applyVariantPayloadToPracticeSet,
   moveQueuedJobByStep,
+  moveWaitingJobByStep,
   reorderQueuedJobs,
+  reorderWaitingJobs,
   summarizeQueue,
 } from '../services/analysisQueue';
 import { dispatchAppBack, registerBackHandler } from '../utils/backNavigation';
@@ -608,6 +611,7 @@ describe('高精度解析、思考深度钳制与程序验算', () => {
     expect(DEFAULT_APP_SETTINGS.ai.enableCodeExecution).toBe(true);
     expect(DEFAULT_APP_SETTINGS.ai.geminiThinkingLevel).toBe('high');
     expect(DEFAULT_APP_SETTINGS.ai.confirmStemBeforeSolve).toBe(false);
+    expect(DEFAULT_APP_SETTINGS.ai.queueHoldMode).toBe(false);
   });
 
   it('buildMistakeAnalyzePrompt 包含 verification_hint、Python 验算与权威题干锁定指令', () => {
@@ -770,6 +774,7 @@ describe('2D 坐标等比缩放、DeepSeek 四档思考、三级模型目录与�
     const stats = summarizeQueue(jobs);
     expect(stats).toEqual({
       total: 7,
+      waitingCount: 0,
       runningCount: 1,
       queuedCount: 3,
       completedCount: 1,
@@ -1191,5 +1196,165 @@ describe('2D SVG 奇数坐标轴网格修复与变式改编独立配置校验', 
 
     const topped = moveQueuedJobByStep(jobs, 'v4', 'top');
     expect(topped.map((j) => j.id)).toEqual(['v1', 'v4', 'v2', 'v3']);
+  });
+});
+
+describe('手机端队列等待模式（waiting 状态计数、调序纯函数与本地持久化）', () => {
+  const mkJob = (
+    id: string,
+    status: AnalysisQueueJob['status'],
+    overrides?: Partial<AnalysisQueueJob>,
+  ): AnalysisQueueJob => ({
+    id,
+    provider: 'antigravity',
+    modelId: 'gemini-4-hydrogen-high',
+    modelLabel: 'Gemini 4 Hydrogen',
+    effort: 'high',
+    effortLabel: 'High',
+    status,
+    createdAt: 1000,
+    stemPreview: `错题 ${id}`,
+    progressText: '',
+    userNote: '',
+    enableCodeExecution: false,
+    syncToBank: false,
+    images: [],
+    ...overrides,
+  });
+
+  it('summarizeQueue 准确统计 waitingCount 且 activeCount 不包含 waiting', () => {
+    const jobs: AnalysisQueueJob[] = [
+      mkJob('w1', 'waiting'),
+      mkJob('w2', 'waiting'),
+      mkJob('q1', 'queued'),
+      mkJob('r1', 'running'),
+      mkJob('c1', 'completed'),
+      mkJob('f1', 'failed'),
+      mkJob('x1', 'cancelled'),
+    ];
+    const stats = summarizeQueue(jobs);
+    expect(stats).toEqual({
+      total: 7,
+      waitingCount: 2,
+      runningCount: 1,
+      queuedCount: 1,
+      completedCount: 1,
+      failedCount: 1,
+      cancelledCount: 1,
+      activeCount: 2,
+    });
+  });
+
+  it('reorderWaitingJobs 与 moveWaitingJobByStep 仅重排 waiting 项而不影响其它状态顺序', () => {
+    const jobs: AnalysisQueueJob[] = [
+      mkJob('c1', 'completed'),
+      mkJob('r1', 'running'),
+      mkJob('w1', 'waiting'),
+      mkJob('q1', 'queued'),
+      mkJob('w2', 'waiting'),
+      mkJob('w3', 'waiting'),
+      mkJob('q2', 'queued'),
+      mkJob('f1', 'failed'),
+    ];
+
+    const topped = moveWaitingJobByStep(jobs, 'w3', 'top');
+    expect(topped.map((j) => j.id)).toEqual(['c1', 'r1', 'w3', 'q1', 'w1', 'w2', 'q2', 'f1']);
+
+    const movedDown = moveWaitingJobByStep(topped, 'w3', 'down');
+    expect(movedDown.map((j) => j.id)).toEqual(['c1', 'r1', 'w1', 'q1', 'w3', 'w2', 'q2', 'f1']);
+
+    const swapped = reorderWaitingJobs(movedDown, 0, 2);
+    expect(swapped.map((j) => j.id)).toEqual(['c1', 'r1', 'w3', 'q1', 'w2', 'w1', 'q2', 'f1']);
+
+    const movedUp = moveWaitingJobByStep(swapped, 'w1', 'up');
+    expect(movedUp.map((j) => j.id)).toEqual(['c1', 'r1', 'w3', 'q1', 'w1', 'w2', 'q2', 'f1']);
+  });
+
+  it('repository.savePendingQueueJobs / loadPendingQueueJobs / deletePendingQueueJob 在回退 localStorage 下可保持顺序、恢复状态与单条删除', async () => {
+    const store = new Map<string, string>();
+    const memoryStorage: Storage = {
+      get length() {
+        return store.size;
+      },
+      clear: () => store.clear(),
+      getItem: (k: string) => store.get(k) ?? null,
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    };
+
+    const prevGlobalLs = (globalThis as { localStorage?: Storage }).localStorage;
+    const prevWinLs =
+      typeof window !== 'undefined'
+        ? (window as { localStorage?: Storage }).localStorage
+        : undefined;
+
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: memoryStorage,
+      configurable: true,
+      writable: true,
+    });
+    if (typeof window !== 'undefined') {
+      Object.defineProperty(window, 'localStorage', {
+        value: memoryStorage,
+        configurable: true,
+        writable: true,
+      });
+    }
+
+    try {
+      const mixedJobs: AnalysisQueueJob[] = [
+        mkJob('c_done', 'completed'),
+        mkJob('w_first', 'waiting', { createdAt: 1001, stemPreview: '第一题' }),
+        mkJob('q_active', 'queued'),
+        mkJob('w_second', 'waiting', {
+          createdAt: 1002,
+          stemPreview: '第二题',
+          errorMsg: '发送失败（已保留在待发送队列）：网络超时',
+        }),
+        mkJob('r_running', 'running', {
+          createdAt: 1003,
+          startedAt: 2000,
+          persistedPending: true,
+        }),
+      ];
+
+      await repository.savePendingQueueJobs(mixedJobs);
+      const rawStored = memoryStorage.getItem('mathstudy_pending_queue_v1');
+      expect(rawStored).toBeTruthy();
+
+      const loaded = await repository.loadPendingQueueJobs();
+      expect(loaded.map((j) => j.id)).toEqual(['w_first', 'w_second', 'r_running']);
+      // 加载恢复后统一规范为 waiting，且清空 startedAt
+      expect(loaded.every((j) => j.status === 'waiting')).toBe(true);
+      expect(loaded[2].startedAt).toBeUndefined();
+      expect(loaded[1].errorMsg).toContain('网络超时');
+
+      await repository.deletePendingQueueJob('w_first');
+      const afterDelete = await repository.loadPendingQueueJobs();
+      expect(afterDelete.map((j) => j.id)).toEqual(['w_second', 'r_running']);
+
+      // 清空剩余暂存项后应清理存储
+      await repository.savePendingQueueJobs([mkJob('only_completed', 'completed')]);
+      expect(await repository.loadPendingQueueJobs()).toEqual([]);
+      expect(memoryStorage.getItem('mathstudy_pending_queue_v1')).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        value: prevGlobalLs,
+        configurable: true,
+        writable: true,
+      });
+      if (typeof window !== 'undefined') {
+        Object.defineProperty(window, 'localStorage', {
+          value: prevWinLs,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
   });
 });

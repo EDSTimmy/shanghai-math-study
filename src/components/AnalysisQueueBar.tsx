@@ -13,7 +13,9 @@ import {
   GripVertical,
   Layers,
   Loader2,
+  PauseCircle,
   RotateCcw,
+  Send,
   Trash2,
   X,
 } from 'lucide-react';
@@ -32,6 +34,9 @@ export interface AnalysisQueueBarProps {
   onCancelJob: (jobId: string) => void;
   onMoveJob: (jobId: string, action: 'up' | 'down' | 'top') => void;
   onReorderQueued: (fromQueuedIdx: number, toQueuedIdx: number) => void;
+  onStartWaitingJobs?: (jobIds?: string[]) => void;
+  onMoveWaitingJob?: (jobId: string, action: 'up' | 'down' | 'top') => void;
+  onReorderWaiting?: (fromWaitingIdx: number, toWaitingIdx: number) => void;
   onRetryJob: (job: AnalysisQueueJob) => void;
   onFallbackClipboardJob: (job: AnalysisQueueJob) => void;
   onOpenMistake: (mistakeId: string) => void;
@@ -52,7 +57,7 @@ function getJobDurationLabel(job: AnalysisQueueJob, now: number): string {
   if (job.status === 'running') {
     return `耗时 ${formatDurationSec(now - (job.startedAt ?? job.createdAt))}`;
   }
-  if (job.status === 'queued') {
+  if (job.status === 'queued' || job.status === 'waiting') {
     return `已等待 ${formatDurationSec(now - job.createdAt)}`;
   }
   const end = job.finishedAt ?? now;
@@ -80,6 +85,9 @@ export function AnalysisQueueBar({
   onCancelJob,
   onMoveJob,
   onReorderQueued,
+  onStartWaitingJobs,
+  onMoveWaitingJob,
+  onReorderWaiting,
   onRetryJob,
   onFallbackClipboardJob,
   onOpenMistake,
@@ -109,8 +117,10 @@ export function AnalysisQueueBar({
     const t = window.setTimeout(() => setDrawerMounted(false), 260);
     return () => window.clearTimeout(t);
   }, [drawerOpen]);
+  const [draggingKind, setDraggingKind] = useState<'waiting' | 'queued' | null>(null);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const draggingKindRef = useRef<'waiting' | 'queued' | null>(null);
   const hoverIdxRef = useRef<number | null>(null);
   const dragStartIdxRef = useRef<number | null>(null);
 
@@ -118,11 +128,11 @@ export function AnalysisQueueBar({
   const fallbackRunning = Boolean(fallbackTask && fallbackTask.status === 'running');
 
   useEffect(() => {
-    if (summary.activeCount === 0 && !fallbackRunning) return;
+    if (summary.activeCount === 0 && summary.waitingCount === 0 && !fallbackRunning) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [summary.activeCount, fallbackRunning]);
+  }, [summary.activeCount, summary.waitingCount, fallbackRunning]);
 
   useEffect(() => {
     if (!drawerOpen) return;
@@ -132,6 +142,10 @@ export function AnalysisQueueBar({
     });
   }, [drawerOpen]);
 
+  const waitingJobs = useMemo(
+    () => jobs.filter((j) => j.status === 'waiting'),
+    [jobs],
+  );
   const runningJobs = useMemo(
     () => jobs.filter((j) => j.status === 'running'),
     [jobs],
@@ -148,14 +162,15 @@ export function AnalysisQueueBar({
     [jobs],
   );
 
-  // 指针拖拽排序（同时兼容桌面鼠标与手机端 WebView 触摸手势）
+  // 分区隔离指针拖拽排序（同时兼容桌面鼠标与手机端 WebView 触摸手势，杜绝跨列表索引串扰）
   useEffect(() => {
-    if (draggingIdx === null) return;
+    if (draggingKind === null || draggingIdx === null) return;
+    const attrName = draggingKind === 'waiting' ? 'data-waiting-index' : 'data-queued-index';
     const handleMove = (ev: PointerEvent) => {
       const el = document.elementFromPoint(ev.clientX, ev.clientY);
-      const target = el?.closest<HTMLElement>('[data-queued-index]');
+      const target = el?.closest<HTMLElement>(`[${attrName}]`);
       if (target) {
-        const raw = target.getAttribute('data-queued-index');
+        const raw = target.getAttribute(attrName);
         if (raw !== null) {
           const idx = Number(raw);
           if (Number.isFinite(idx)) {
@@ -166,13 +181,20 @@ export function AnalysisQueueBar({
       }
     };
     const handleUp = () => {
+      const kind = draggingKindRef.current;
       const from = dragStartIdxRef.current;
       const to = hoverIdxRef.current;
-      if (from !== null && to !== null && from !== to) {
-        onReorderQueued(from, to);
+      if (kind && from !== null && to !== null && from !== to) {
+        if (kind === 'waiting') {
+          onReorderWaiting?.(from, to);
+        } else {
+          onReorderQueued(from, to);
+        }
       }
+      draggingKindRef.current = null;
       dragStartIdxRef.current = null;
       hoverIdxRef.current = null;
+      setDraggingKind(null);
       setDraggingIdx(null);
       setHoverIdx(null);
     };
@@ -184,13 +206,15 @@ export function AnalysisQueueBar({
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
     };
-  }, [draggingIdx, onReorderQueued]);
+  }, [draggingKind, draggingIdx, onReorderQueued, onReorderWaiting]);
 
-  const startDragQueued = (idx: number, e: React.PointerEvent) => {
+  const startDrag = (kind: 'waiting' | 'queued', idx: number, e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    draggingKindRef.current = kind;
     dragStartIdxRef.current = idx;
     hoverIdxRef.current = idx;
+    setDraggingKind(kind);
     setDraggingIdx(idx);
     setHoverIdx(idx);
   };
@@ -240,12 +264,25 @@ export function AnalysisQueueBar({
       const parts = [
         summary.runningCount > 0 ? `进行中 ${summary.runningCount}` : null,
         summary.queuedCount > 0 ? `排队 ${summary.queuedCount}` : null,
+        summary.waitingCount > 0 ? `待发送 ${summary.waitingCount}` : null,
         summary.completedCount > 0 ? `已完成 ${summary.completedCount}` : null,
       ].filter(Boolean);
       headline = `${queueTitlePrefix} · ${parts.join(' · ')}`;
       if (leadActiveJob) {
         const eff = leadActiveJob.effortLabel ? `(${leadActiveJob.effortLabel})` : '';
         subline = `${leadActiveJob.modelLabel}${eff} · ${getJobDurationLabel(leadActiveJob, now)} · ${getJobStemSubtitle(leadActiveJob)}`;
+      }
+    } else if (summary.waitingCount > 0) {
+      containerCls =
+        'bg-indigo-50/95 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800/80 text-indigo-950 dark:text-indigo-100';
+      iconEl = <PauseCircle size={17} className="text-indigo-600 dark:text-indigo-400 shrink-0" />;
+      headline = `待发送队列 · ${summary.waitingCount} 题已暂存`;
+      const firstWaiting = waitingJobs[0];
+      if (firstWaiting) {
+        const eff = firstWaiting.effortLabel ? `(${firstWaiting.effortLabel})` : '';
+        subline = firstWaiting.errorMsg
+          ? `${firstWaiting.modelLabel}${eff} · ${firstWaiting.errorMsg}`
+          : `${firstWaiting.modelLabel}${eff} · ${getJobDurationLabel(firstWaiting, now)} · ${getJobStemSubtitle(firstWaiting)}`;
       }
     } else if (summary.failedCount > 0) {
       containerCls =
@@ -289,7 +326,20 @@ export function AnalysisQueueBar({
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          {summary.activeCount === 0 && latestCompletedJob && (
+          {summary.waitingCount > 0 && summary.activeCount === 0 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onStartWaitingJobs?.();
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700 transition shadow-sm"
+            >
+              <Send size={11} />
+              开始发送解析
+            </button>
+          )}
+          {summary.activeCount === 0 && summary.waitingCount === 0 && latestCompletedJob && (
             <button
               type="button"
               onClick={(e) => {
@@ -313,7 +363,7 @@ export function AnalysisQueueBar({
             队列 ({summary.total})
             <ChevronDown size={13} />
           </span>
-          {summary.activeCount === 0 && (
+          {summary.activeCount === 0 && summary.waitingCount === 0 && (
             <button
               type="button"
               title="清空已结束队列"
@@ -385,18 +435,38 @@ export function AnalysisQueueBar({
     );
   };
 
-  const renderJobCard = (job: AnalysisQueueJob, queuedIdx?: number) => {
+  const renderJobCard = (
+    job: AnalysisQueueJob,
+    opts?: { queuedIdx?: number; waitingIdx?: number },
+  ) => {
     const isVariant = job.taskKind === 'variant';
+    const waitingIdx = opts?.waitingIdx;
+    const queuedIdx = opts?.queuedIdx;
+    const isWaiting = job.status === 'waiting' && typeof waitingIdx === 'number';
     const isQueued = job.status === 'queued' && typeof queuedIdx === 'number';
     const isRunning = job.status === 'running';
-    const isDraggingThis = isQueued && draggingIdx === queuedIdx;
-    const isHoverTarget = isQueued && hoverIdx === queuedIdx && draggingIdx !== null && draggingIdx !== queuedIdx;
+    const isReorderable = isWaiting || isQueued;
+    const activeIndex = isWaiting ? waitingIdx : isQueued ? queuedIdx : undefined;
+    const totalInSection = isWaiting ? waitingJobs.length : queuedJobs.length;
+    const isDraggingThis =
+      (isWaiting && draggingKind === 'waiting' && draggingIdx === waitingIdx) ||
+      (isQueued && draggingKind === 'queued' && draggingIdx === queuedIdx);
+    const isHoverTarget =
+      ((isWaiting && draggingKind === 'waiting' && hoverIdx === waitingIdx) ||
+        (isQueued && draggingKind === 'queued' && hoverIdx === queuedIdx)) &&
+      draggingIdx !== null &&
+      draggingIdx !== activeIndex;
 
     const statusBadge =
       job.status === 'running'
         ? {
             text: isVariant ? '改编中' : '解析中',
             cls: 'bg-sky-100 text-sky-700 dark:bg-sky-900/60 dark:text-sky-300',
+          }
+        : job.status === 'waiting'
+        ? {
+            text: `待发送 #${(waitingIdx ?? 0) + 1}`,
+            cls: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/55 dark:text-indigo-300',
           }
         : job.status === 'queued'
         ? { text: `排队 #${(queuedIdx ?? 0) + 1}`, cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300' }
@@ -418,6 +488,7 @@ export function AnalysisQueueBar({
     return (
       <div
         key={job.id}
+        data-waiting-index={isWaiting ? waitingIdx : undefined}
         data-queued-index={isQueued ? queuedIdx : undefined}
         className={`rounded-2xl border p-3.5 transition-[transform,opacity,border-color,background-color] ${
           isDraggingThis
@@ -429,11 +500,11 @@ export function AnalysisQueueBar({
       >
         <div className="flex items-start justify-between gap-2.5">
           <div className="flex items-start gap-2 min-w-0 flex-1">
-            {isQueued && (
+            {isReorderable && (
               <button
                 type="button"
-                title="按住拖拽调整排队顺序"
-                onPointerDown={(e) => startDragQueued(queuedIdx!, e)}
+                title={isWaiting ? '按住拖拽调整待发送顺序' : '按住拖拽调整排队顺序'}
+                onPointerDown={(e) => startDrag(isWaiting ? 'waiting' : 'queued', activeIndex!, e)}
                 className="mt-0.5 p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-grab active:cursor-grabbing touch-none shrink-0"
               >
                 <GripVertical size={16} />
@@ -474,7 +545,7 @@ export function AnalysisQueueBar({
                   <span className="truncate">{job.progressText}</span>
                 </div>
               )}
-              {job.status === 'failed' && job.errorMsg && (
+              {(job.status === 'failed' || job.status === 'waiting') && job.errorMsg && (
                 <div className="text-[11px] text-rose-600 dark:text-rose-400 mt-1.5 break-words bg-rose-50 dark:bg-rose-950/30 rounded-xl px-2.5 py-1.5">
                   {job.errorMsg}
                 </div>
@@ -493,12 +564,16 @@ export function AnalysisQueueBar({
 
         {/* 操作区 */}
         <div className="flex items-center justify-between gap-2 flex-wrap mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
-          {isQueued ? (
+          {isReorderable ? (
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                disabled={queuedIdx === 0}
-                onClick={() => onMoveJob(job.id, 'top')}
+                disabled={activeIndex === 0}
+                onClick={() =>
+                  isWaiting
+                    ? onMoveWaitingJob?.(job.id, 'top')
+                    : onMoveJob(job.id, 'top')
+                }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-xl text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-35 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
               >
                 <ArrowUpToLine size={12} />
@@ -506,8 +581,12 @@ export function AnalysisQueueBar({
               </button>
               <button
                 type="button"
-                disabled={queuedIdx === 0}
-                onClick={() => onMoveJob(job.id, 'up')}
+                disabled={activeIndex === 0}
+                onClick={() =>
+                  isWaiting
+                    ? onMoveWaitingJob?.(job.id, 'up')
+                    : onMoveJob(job.id, 'up')
+                }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-xl text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-35 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
               >
                 <ChevronUp size={13} />
@@ -515,8 +594,12 @@ export function AnalysisQueueBar({
               </button>
               <button
                 type="button"
-                disabled={queuedIdx === queuedJobs.length - 1}
-                onClick={() => onMoveJob(job.id, 'down')}
+                disabled={activeIndex === totalInSection - 1}
+                onClick={() =>
+                  isWaiting
+                    ? onMoveWaitingJob?.(job.id, 'down')
+                    : onMoveJob(job.id, 'down')
+                }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-xl text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-35 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
               >
                 <ChevronDown size={13} />
@@ -531,6 +614,26 @@ export function AnalysisQueueBar({
           )}
 
           <div className="flex items-center gap-1.5">
+            {isWaiting && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onStartWaitingJobs?.([job.id])}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition"
+                >
+                  <Send size={12} />
+                  发送此题
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onCancelJob(job.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-semibold bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition"
+                >
+                  <Trash2 size={12} />
+                  移除
+                </button>
+              </>
+            )}
             {(isRunning || isQueued) && (
               <button
                 type="button"
@@ -631,6 +734,14 @@ export function AnalysisQueueBar({
                     </span>
                   </div>
                   <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    {summary.waitingCount > 0 && (
+                      <>
+                        <span className="text-indigo-600 dark:text-indigo-400 font-semibold">
+                          待发送 {summary.waitingCount}
+                        </span>
+                        <span>·</span>
+                      </>
+                    )}
                     <span>解析中 {summary.runningCount}</span>
                     <span>·</span>
                     <span>排队 {summary.queuedCount}</span>
@@ -672,7 +783,7 @@ export function AnalysisQueueBar({
               </div>
 
               {/* Scrollable List */}
-              <div className="flex-1 overflow-y-auto px-4 sm:px-5 py-4 space-y-4">
+              <div className="flex-1 overflow-y-auto px-4 sm:px-5 py-4 space-y-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))]">
                 {jobs.length === 0 ? (
                   <div className="py-12 text-center text-sm text-slate-400">
                     当前解析队列为空
@@ -690,6 +801,27 @@ export function AnalysisQueueBar({
                       </section>
                     )}
 
+                    {waitingJobs.length > 0 && (
+                      <section className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 px-1 flex-wrap">
+                          <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                            待发送暂存队列（{waitingJobs.length} · 支持拖拽或按钮调序）
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onStartWaitingJobs?.()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 transition shadow-sm"
+                          >
+                            <Send size={13} />
+                            开始发送解析 ({waitingJobs.length} 题)
+                          </button>
+                        </div>
+                        <div className="space-y-2.5">
+                          {waitingJobs.map((job, idx) => renderJobCard(job, { waitingIdx: idx }))}
+                        </div>
+                      </section>
+                    )}
+
                     {queuedJobs.length > 0 && (
                       <section className="space-y-2">
                         <div className="flex items-center justify-between px-1">
@@ -698,7 +830,7 @@ export function AnalysisQueueBar({
                           </span>
                         </div>
                         <div className="space-y-2.5">
-                          {queuedJobs.map((job, idx) => renderJobCard(job, idx))}
+                          {queuedJobs.map((job, idx) => renderJobCard(job, { queuedIdx: idx }))}
                         </div>
                       </section>
                     )}

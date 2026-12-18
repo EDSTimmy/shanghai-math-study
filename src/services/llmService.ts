@@ -56,6 +56,8 @@ export interface AiSettings {
   lastChatSelection?: UnifiedModelSelection;
   /** 「组卷」板块 AI 同构变式改编专用模型与验算配置 */
   variantConfig?: VariantAdaptConfig;
+  /** 仅手机端：开启后入队先暂存本地不自动发送解析，需在队列页手动点击开始发送 */
+  queueHoldMode?: boolean;
 }
 
 export function modelSupportsXHigh(model: string): boolean {

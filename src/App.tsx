@@ -86,8 +86,10 @@ import {
   applyVariantPayloadToPracticeSet,
   buildMistakeRecordFromPayload,
   moveQueuedJobByStep,
+  moveWaitingJobByStep,
   QueuedImageInput,
   reorderQueuedJobs,
+  reorderWaitingJobs,
   VariantGenPayload,
   VariantQueueMeta,
   VariantVerifyPayload,
@@ -219,6 +221,22 @@ export function App() {
         const loaded = await repository.loadAll();
         setSnapshot(loaded);
         applyMaterialYouTheme(loaded.settings.theme);
+        try {
+          const pendingJobs = await repository.loadPendingQueueJobs();
+          if (pendingJobs.length > 0) {
+            const restored = pendingJobs.map((j) => ({
+              ...j,
+              status: 'waiting' as const,
+              persistedPending: true,
+            }));
+            commitQueueJobs((prev) => {
+              const existingIds = new Set(prev.map((x) => x.id));
+              return [...prev, ...restored.filter((x) => !existingIds.has(x.id))];
+            });
+          }
+        } catch {
+          // 忽略暂存队列读取失败，避免阻塞主应用启动
+        }
         if (!isAndroid) {
           const fp = await repository.getDbChangeFingerprint();
           if (fp) {
@@ -898,6 +916,20 @@ export function App() {
     setTab('chat');
   }, []);
 
+  const commitQueueJobs = useCallback(
+    (updater: (prev: AnalysisQueueJob[]) => AnalysisQueueJob[]): AnalysisQueueJob[] => {
+      const next = updater(queueJobsRef.current);
+      queueJobsRef.current = next;
+      setQueueJobs(next);
+      return next;
+    },
+    [],
+  );
+
+  const persistWaitingJobs = useCallback((jobs: AnalysisQueueJob[]) => {
+    void repository.savePendingQueueJobs(jobs);
+  }, []);
+
   const runLocalApiQueueJob = useCallback(
     async (job: AnalysisQueueJob) => {
       const aiSettings = snapshotRef.current.settings.ai;
@@ -949,13 +981,14 @@ export function App() {
         if (cancelledJobIdsRef.current.has(job.id)) return;
 
         await handleAddMistake(record, job.syncToBank);
-        setQueueJobs((prev) =>
+        commitQueueJobs((prev) =>
           prev.map((x) =>
             x.id === job.id
               ? {
                   ...x,
                   status: 'completed',
                   finishedAt: Date.now(),
+                  persistedPending: false,
                   stemPreview: extractStemPreview(record.stemLatex, 64),
                   progressText: '解析完成并已写入错题本',
                   resultMistakeId: record.id,
@@ -964,10 +997,13 @@ export function App() {
               : x,
           ),
         );
+        if (job.persistedPending) {
+          void repository.deletePendingQueueJob(job.id);
+        }
       } catch (err) {
         if (cancelledJobIdsRef.current.has(job.id)) return;
         const msg = formatErrorMessage(err);
-        setQueueJobs((prev) =>
+        commitQueueJobs((prev) =>
           prev.map((x) =>
             x.id === job.id
               ? {
@@ -984,7 +1020,7 @@ export function App() {
         );
       }
     },
-    [handleAddMistake],
+    [commitQueueJobs, handleAddMistake],
   );
 
   const runVariantQueueJob = useCallback(
@@ -1291,6 +1327,33 @@ export function App() {
           ? input.userNote.replace(/\s+/g, ' ').trim().slice(0, 64)
           : `待识图（${input.images.length} 张图片）`;
 
+      const shouldHold = isAndroid && Boolean(aiSettings.queueHoldMode);
+      if (shouldHold) {
+        const job: AnalysisQueueJob = {
+          id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          provider: input.selection.provider,
+          modelId,
+          modelLabel: summary.modelLabel,
+          effort: input.selection.effort,
+          effortLabel: summary.effortLabel,
+          status: 'waiting',
+          createdAt: Date.now(),
+          startedAt: undefined,
+          stemPreview,
+          progressText: '已暂存等待发送（可在队列页面调序后点击开始发送解析）',
+          userNote: input.userNote,
+          confirmedStemLatex: input.confirmedStemLatex,
+          enableCodeExecution: input.enableCodeExecution,
+          syncToBank: input.syncToBank,
+          images: input.images,
+          persistedPending: true,
+        };
+        cancelledJobIdsRef.current.delete(job.id);
+        const nextJobs = commitQueueJobs((prev) => [...prev, job]);
+        persistWaitingJobs(nextJobs);
+        return;
+      }
+
       const job: AnalysisQueueJob = {
         id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         provider: input.selection.provider,
@@ -1313,7 +1376,138 @@ export function App() {
       };
       void enqueueNewJobObject(job);
     },
-    [enqueueNewJobObject],
+    [commitQueueJobs, enqueueNewJobObject, isAndroid, persistWaitingJobs],
+  );
+
+  const handleStartWaitingJobs = useCallback(
+    async (jobIds?: string[]) => {
+      const idSet = jobIds && jobIds.length > 0 ? new Set(jobIds) : null;
+      const targets = queueJobsRef.current.filter(
+        (j) => j.status === 'waiting' && (!idSet || idSet.has(j.id)),
+      );
+      if (targets.length === 0) return;
+
+      const targetIdSet = new Set(targets.map((t) => t.id));
+      const nowBase = Date.now();
+      const launchedMap = new Map<string, AnalysisQueueJob>();
+
+      const nextJobs = commitQueueJobs((prev) =>
+        prev.map((j) => {
+          if (!targetIdSet.has(j.id)) return j;
+          cancelledJobIdsRef.current.delete(j.id);
+          if (j.provider === 'antigravity') {
+            const updated: AnalysisQueueJob = {
+              ...j,
+              status: 'queued',
+              startedAt: undefined,
+              finishedAt: undefined,
+              errorMsg: undefined,
+              persistedPending: true,
+              progressText: '正在发送到电脑端 Antigravity 队列...',
+            };
+            launchedMap.set(j.id, updated);
+            return updated;
+          }
+          const updated: AnalysisQueueJob = {
+            ...j,
+            status: 'running',
+            startedAt: nowBase,
+            finishedAt: undefined,
+            errorMsg: undefined,
+            rateLimited: undefined,
+            serviceUnavailable: undefined,
+            persistedPending: true,
+            progressText: `正在并发调用 ${j.modelLabel} 进行解析与验算...`,
+          };
+          launchedMap.set(j.id, updated);
+          return updated;
+        }),
+      );
+      persistWaitingJobs(nextJobs);
+
+      for (const t of targets) {
+        if (t.provider === 'api' || t.provider === 'deepseek') {
+          const launched = launchedMap.get(t.id);
+          if (launched) {
+            void runLocalApiQueueJob(launched);
+          }
+        }
+      }
+
+      // Antigravity 通道严格按用户当前排队顺序逐条串行发送，保证电脑端 FIFO 顺序一致且断网可逐条保留回退
+      const pendingAgyIds = new Set(
+        targets.filter((t) => t.provider === 'antigravity').map((t) => t.id),
+      );
+      while (pendingAgyIds.size > 0) {
+        const job = queueJobsRef.current.find(
+          (j) =>
+            pendingAgyIds.has(j.id) &&
+            j.provider === 'antigravity' &&
+            j.status === 'queued',
+        );
+        if (!job) break;
+        pendingAgyIds.delete(job.id);
+
+        if (cancelledJobIdsRef.current.has(job.id)) {
+          void repository.deletePendingQueueJob(job.id);
+          continue;
+        }
+        try {
+          await antigravityBridgeApi.enqueueJob(snapshotRef.current.settings.ai, {
+            jobId: job.id,
+            modelId: job.modelId,
+            modelLabel: job.modelLabel,
+            effort: job.effort,
+            effortLabel: job.effortLabel,
+            userNote: job.userNote,
+            confirmedStemLatex: job.confirmedStemLatex,
+            images: job.images,
+            syncToBank: job.syncToBank,
+          });
+          if (cancelledJobIdsRef.current.has(job.id)) {
+            void antigravityBridgeApi.cancelJob(snapshotRef.current.settings.ai, job.id);
+            void repository.deletePendingQueueJob(job.id);
+            continue;
+          }
+          commitQueueJobs((prev) =>
+            prev.map((x) =>
+              x.id === job.id
+                ? {
+                    ...x,
+                    remoteJobId: job.id,
+                    persistedPending: false,
+                    progressText: '已送达电脑端 Antigravity 队列等待解析...',
+                  }
+                : x,
+            ),
+          );
+          void repository.deletePendingQueueJob(job.id);
+        } catch (err) {
+          if (cancelledJobIdsRef.current.has(job.id)) {
+            void repository.deletePendingQueueJob(job.id);
+            continue;
+          }
+          const msg = formatErrorMessage(err);
+          const afterFail = commitQueueJobs((prev) =>
+            prev.map((x) =>
+              x.id === job.id
+                ? {
+                    ...x,
+                    status: 'waiting',
+                    startedAt: undefined,
+                    finishedAt: undefined,
+                    persistedPending: true,
+                    errorMsg: `发送失败（已保留在待发送队列）：${msg}`,
+                    progressText: '发送失败 · 已保留本地等待重发',
+                  }
+                : x,
+            ),
+          );
+          persistWaitingJobs(afterFail);
+        }
+      }
+    },
+    [commitQueueJobs, persistWaitingJobs, runLocalApiQueueJob],
   );
 
   const hasActiveAgyJobs = useMemo(
@@ -1364,7 +1558,7 @@ export function App() {
           }
         }
 
-        setQueueJobs((prev) =>
+        commitQueueJobs((prev) =>
           prev.map((j) => {
             if ((j.taskKind ?? 'mistake') !== 'mistake' || j.provider !== 'antigravity') return j;
             const r = remoteMap.get(j.remoteJobId ?? j.id);
@@ -1378,9 +1572,13 @@ export function App() {
                 : j.status;
             const rec =
               r.record && typeof r.record === 'object' ? (r.record as MistakeRecord) : j.resultRecord;
+            if (nextStatus === 'completed' && j.persistedPending) {
+              void repository.deletePendingQueueJob(j.id);
+            }
             return {
               ...j,
               status: nextStatus,
+              persistedPending: nextStatus === 'completed' ? false : j.persistedPending,
               startedAt: typeof r.startedAt === 'number' ? r.startedAt : j.startedAt,
               finishedAt: typeof r.finishedAt === 'number' ? r.finishedAt : j.finishedAt,
               stemPreview:
@@ -1412,30 +1610,37 @@ export function App() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [hasActiveAgyJobs, handleAddMistake, isAndroid, refreshFromDesktopDb]);
+  }, [hasActiveAgyJobs, commitQueueJobs, handleAddMistake, isAndroid, refreshFromDesktopDb]);
 
   const handleCancelJob = useCallback((jobId: string) => {
     cancelledJobIdsRef.current.add(jobId);
     const target = queueJobsRef.current.find((j) => j.id === jobId);
-    setQueueJobs((prev) =>
+    if (target?.status === 'waiting') {
+      commitQueueJobs((prev) => prev.filter((j) => j.id !== jobId));
+      void repository.deletePendingQueueJob(jobId);
+      return;
+    }
+    commitQueueJobs((prev) =>
       prev.map((j) =>
         j.id === jobId
           ? {
               ...j,
               status: 'cancelled',
               finishedAt: Date.now(),
+              persistedPending: false,
               progressText: j.taskKind === 'variant' ? '已取消变式改编' : '已取消解析',
             }
           : j,
       ),
     );
+    void repository.deletePendingQueueJob(jobId);
     if (target && (target.taskKind ?? 'mistake') === 'mistake' && target.provider === 'antigravity') {
       void antigravityBridgeApi.cancelJob(
         snapshotRef.current.settings.ai,
         target.remoteJobId ?? target.id,
       );
     }
-  }, []);
+  }, [commitQueueJobs]);
 
   const syncRemoteAgyOrder = useCallback((nextJobs: AnalysisQueueJob[]) => {
     const orderedIds = nextJobs
@@ -1453,28 +1658,45 @@ export function App() {
 
   const handleMoveJob = useCallback(
     (jobId: string, action: 'up' | 'down' | 'top') => {
-      const next = moveQueuedJobByStep(queueJobsRef.current, jobId, action);
-      queueJobsRef.current = next;
-      setQueueJobs(next);
+      const next = commitQueueJobs((prev) => moveQueuedJobByStep(prev, jobId, action));
       syncRemoteAgyOrder(next);
     },
-    [syncRemoteAgyOrder],
+    [commitQueueJobs, syncRemoteAgyOrder],
   );
 
   const handleReorderQueued = useCallback(
     (fromIdx: number, toIdx: number) => {
-      const next = reorderQueuedJobs(queueJobsRef.current, fromIdx, toIdx);
-      queueJobsRef.current = next;
-      setQueueJobs(next);
+      const next = commitQueueJobs((prev) => reorderQueuedJobs(prev, fromIdx, toIdx));
       syncRemoteAgyOrder(next);
     },
-    [syncRemoteAgyOrder],
+    [commitQueueJobs, syncRemoteAgyOrder],
+  );
+
+  const handleMoveWaitingJob = useCallback(
+    (jobId: string, action: 'up' | 'down' | 'top') => {
+      const next = commitQueueJobs((prev) => moveWaitingJobByStep(prev, jobId, action));
+      persistWaitingJobs(next);
+    },
+    [commitQueueJobs, persistWaitingJobs],
+  );
+
+  const handleReorderWaitingJobs = useCallback(
+    (fromWaitingIdx: number, toWaitingIdx: number) => {
+      const next = commitQueueJobs((prev) =>
+        reorderWaitingJobs(prev, fromWaitingIdx, toWaitingIdx),
+      );
+      persistWaitingJobs(next);
+    },
+    [commitQueueJobs, persistWaitingJobs],
   );
 
   const handleRetryJob = useCallback(
     (oldJob: AnalysisQueueJob) => {
       const isAgy = oldJob.provider === 'antigravity';
       const isVariant = oldJob.taskKind === 'variant';
+      if (oldJob.persistedPending) {
+        void repository.deletePendingQueueJob(oldJob.id);
+      }
       const newJob: AnalysisQueueJob = {
         ...oldJob,
         id: `${isVariant ? 'vjob' : 'job'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1488,6 +1710,7 @@ export function App() {
         remoteJobId: undefined,
         resultMistakeId: undefined,
         resultRecord: undefined,
+        persistedPending: false,
         progressText: isVariant
           ? isAgy
             ? `重新排队等待本机 Antigravity 改编（第 ${oldJob.variantMeta?.itemOrder ?? ''} 题）...`
@@ -1496,19 +1719,31 @@ export function App() {
             ? '正在重新发送到电脑端队列...'
             : `正在重新并发调用 ${oldJob.modelLabel} 解析...`,
       };
-      const filtered = queueJobsRef.current.filter((x) => x.id !== oldJob.id);
-      queueJobsRef.current = filtered;
-      setQueueJobs(filtered);
+      commitQueueJobs((prev) => prev.filter((x) => x.id !== oldJob.id));
       void enqueueNewJobObject(newJob);
     },
-    [enqueueNewJobObject],
+    [commitQueueJobs, enqueueNewJobObject],
   );
 
   const handleClearFinishedJobs = useCallback(() => {
-    setQueueJobs((prev) =>
-      prev.filter((j) => j.status === 'queued' || j.status === 'running'),
+    const removedPendingIds = queueJobsRef.current
+      .filter(
+        (j) =>
+          j.status !== 'waiting' &&
+          j.status !== 'queued' &&
+          j.status !== 'running' &&
+          j.persistedPending,
+      )
+      .map((j) => j.id);
+    commitQueueJobs((prev) =>
+      prev.filter(
+        (j) => j.status === 'waiting' || j.status === 'queued' || j.status === 'running',
+      ),
     );
-  }, []);
+    for (const id of removedPendingIds) {
+      void repository.deletePendingQueueJob(id);
+    }
+  }, [commitQueueJobs]);
 
   const clipboardPacketForFallback = useMemo<ClipboardTaskPacket | null>(() => {
     if (!clipboardFallbackJob) return null;
@@ -1882,6 +2117,9 @@ export function App() {
               onCancelJob={handleCancelJob}
               onMoveJob={handleMoveJob}
               onReorderQueued={handleReorderQueued}
+              onStartWaitingJobs={handleStartWaitingJobs}
+              onMoveWaitingJob={handleMoveWaitingJob}
+              onReorderWaiting={handleReorderWaitingJobs}
               onRetryJob={handleRetryJob}
               onFallbackClipboardJob={(job) => setClipboardFallbackJob(job)}
               onOpenMistake={(mistakeId) => handleNavigateMistakes({ mistakeId })}
@@ -1983,13 +2221,14 @@ export function App() {
             meta: { modelUsed: '剪贴板兜底解析' },
           });
           await handleAddMistake(record, job.syncToBank);
-          setQueueJobs((prev) =>
+          commitQueueJobs((prev) =>
             prev.map((x) =>
               x.id === job.id
                 ? {
                     ...x,
                     status: 'completed',
                     finishedAt: Date.now(),
+                    persistedPending: false,
                     stemPreview: extractStemPreview(record.stemLatex, 64),
                     progressText: '剪贴板回填并写入错题本',
                     errorMsg: undefined,
@@ -1999,6 +2238,9 @@ export function App() {
                 : x,
             ),
           );
+          if (job.persistedPending) {
+            void repository.deletePendingQueueJob(job.id);
+          }
           setClipboardFallbackJob(null);
         }}
       />
