@@ -88,6 +88,9 @@ interface ChatPageProps {
   isTabActive: boolean;
   isMobilePortrait?: boolean;
   mobileNavVisible?: boolean;
+  externalTopBar?: boolean;
+  externalActionRef?: React.MutableRefObject<{ openDrawer: () => void; newChat: () => void } | null>;
+  onActiveTitleChange?: (title: string | null) => void;
   topBarHandlesSafeArea?: boolean;
   onToggleMobileNav?: (showNav: boolean) => void;
   pendingMistakeContext?: ChatMistakePayload | null;
@@ -173,7 +176,10 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
   sessions,
   isTabActive,
   isMobilePortrait = false,
-  mobileNavVisible = false,
+  mobileNavVisible = true,
+  externalTopBar = false,
+  externalActionRef,
+  onActiveTitleChange,
   topBarHandlesSafeArea = false,
   onToggleMobileNav,
   pendingMistakeContext = null,
@@ -222,6 +228,11 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
     () => visibleSessions.find((s) => s.id === activeSessionId) ?? null,
     [visibleSessions, activeSessionId],
   );
+  const activeSessionTitle = activeSession?.title ?? null;
+
+  useEffect(() => {
+    onActiveTitleChange?.(activeSessionTitle);
+  }, [activeSessionTitle, onActiveTitleChange]);
 
   const filteredDrawerSessions = useMemo(() => {
     const q = drawerSearch.trim().toLowerCase();
@@ -365,6 +376,20 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
     }
     window.setTimeout(() => inputRef.current?.focus(), 60);
   };
+
+  const handleNewChatRef = useRef<() => void>(() => {});
+  handleNewChatRef.current = handleNewChat;
+
+  useEffect(() => {
+    if (!externalActionRef) return;
+    externalActionRef.current = {
+      openDrawer: () => setDrawerOpen(true),
+      newChat: () => handleNewChatRef.current(),
+    };
+    return () => {
+      externalActionRef.current = null;
+    };
+  }, [externalActionRef]);
 
   const handlePickImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
@@ -763,7 +788,8 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
 
   return (
     <div className="h-full w-full flex flex-col max-w-4xl mx-auto">
-      {/* Gemini App 风格极简顶栏：左汉堡抽屉 / 中当前标题 / 右新建对话 */}
+      {/* Gemini App 风格极简顶栏：当手机端交由外层 M3TopAppBar 统一承接时跳过渲染 */}
+      {!externalTopBar && (
       <div className={`shrink-0 ${topBarHandlesSafeArea ? 'safe-pt' : ''} ${isMobilePortrait ? 'bg-surface' : ''}`}>
       {isMobilePortrait ? (
         <div className="flex items-center justify-between gap-2 min-h-[60px] py-1.5">
@@ -843,6 +869,7 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
       </div>
       )}
       </div>
+      )}
 
       {chatToast && (
         <div className="shrink-0 flex justify-center pb-1">

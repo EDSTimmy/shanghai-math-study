@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronRight, Menu, Plus, X } from 'lucide-react';
 import { TabAnimationMode } from '../theme/materialYou';
@@ -47,7 +47,7 @@ function resetActivePanel(el: HTMLDivElement) {
  * 1:1 复刻 FlClash home.dart + prism_ui PageView 保活与 60fps GPU 切换容器：
  * - 固定 key={item.id}，主板块首次访问后永久保活、不丢 KaTeX/Canvas 状态与 scrollTop
  * - 未访问过的面板延迟到首次点击再挂载，非活跃面板使用 contentVisibility: hidden 移出绘制树
- * - 桌面宽屏（compactMotion=true）使用轻量单层短位移滑入（170ms），移动端保留双面板视差滑屏
+ * - 桌面宽屏（compactMotion=true）使用轻量单层短位移滑入（120ms），移动端使用双面板 1:1 水平平移滑屏
  */
 export function PrismTabViewport<T extends string>({
   activeTab,
@@ -59,7 +59,7 @@ export function PrismTabViewport<T extends string>({
   onActiveScroll,
 }: {
   activeTab: T;
-  tabs: Array<{ id: T; content: React.ReactNode; fullHeight?: boolean }>;
+  tabs: Array<{ id: T; content: React.ReactNode; fullHeight?: boolean; paddingClass?: string }>;
   animation?: TabAnimationMode;
   compactMotion?: boolean;
   prewarmIds?: T[];
@@ -71,16 +71,63 @@ export function PrismTabViewport<T extends string>({
   onActiveScrollRef.current = onActiveScroll;
   const hasOnActiveScroll = Boolean(onActiveScroll);
   const animsRef = useRef<Animation[]>([]);
+  const rafIdRef = useRef<number | null>(null);
   const mountedRef = useRef(false);
   const prevTabRef = useRef<T>(activeTab);
+  const activeTabRef = useRef<T>(activeTab);
+  activeTabRef.current = activeTab;
   const seqRef = useRef(0);
   const visitedRef = useRef<Set<T>>(new Set([activeTab]));
-  const isFirstVisitThisRender = !visitedRef.current.has(activeTab);
+  const paintedTabsRef = useRef<Set<T>>(new Set());
   visitedRef.current.add(activeTab);
   const [, forcePrewarmTick] = useState(0);
 
   const tabIdsRef = useRef<T[]>(tabs.map((t) => t.id));
   tabIdsRef.current = tabs.map((t) => t.id);
+  const tabIdsKey = tabIdsRef.current.join('|');
+
+  const cancelRunning = useCallback(() => {
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current);
+    }
+    rafIdRef.current = null;
+    for (const anim of animsRef.current) {
+      try {
+        anim.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    animsRef.current = [];
+  }, []);
+
+  const settlePanels = useCallback((targetTab: T) => {
+    for (const id of tabIdsRef.current) {
+      const el = panelRefs.current[id];
+      if (!el) continue;
+      if (id === targetTab) {
+        resetActivePanel(el);
+      } else {
+        resetHiddenPanel(el);
+      }
+    }
+  }, []);
+
+  // 监听视口尺寸与横竖屏变化，在空闲态归位各面板；组件卸载时同步取消未完成动画与 rAF
+  useEffect(() => {
+    const handleViewportChange = () => {
+      if (animsRef.current.length === 0 && rafIdRef.current === null) {
+        settlePanels(activeTabRef.current);
+      }
+    };
+    window.addEventListener('resize', handleViewportChange);
+    window.addEventListener('orientationchange', handleViewportChange);
+    return () => {
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('orientationchange', handleViewportChange);
+      cancelRunning();
+    };
+  }, [cancelRunning, settlePanels]);
 
   // 仅当显式传入 onActiveScroll 时，在当前激活面板上挂载被动滚动监听（rAF 节流，桌面端零开销）
   useEffect(() => {
@@ -159,37 +206,25 @@ export function PrismTabViewport<T extends string>({
   }, [prewarmKey]);
 
   useLayoutEffect(() => {
-    const cancelRunning = () => {
-      for (const anim of animsRef.current) {
-        try {
-          anim.cancel();
-        } catch {
-          // ignore
-        }
-      }
-      animsRef.current = [];
-    };
-
     const ids = tabIdsRef.current;
 
-    // 首帧挂载：Paint 前同步设置唯一显隐状态
+    // 首帧挂载：Paint 前同步设置唯一显隐状态并记录已绘制面板
     if (!mountedRef.current) {
       mountedRef.current = true;
       prevTabRef.current = activeTab;
-      for (const id of ids) {
-        const el = panelRefs.current[id];
-        if (!el) continue;
-        if (id === activeTab) {
-          resetActivePanel(el);
-        } else {
-          resetHiddenPanel(el);
-        }
-      }
+      paintedTabsRef.current.add(activeTab);
+      settlePanels(activeTab);
       return;
     }
 
     const prevTab = prevTabRef.current;
-    if (prevTab === activeTab) return;
+    if (prevTab === activeTab) {
+      if (animsRef.current.length === 0 && rafIdRef.current === null) {
+        paintedTabsRef.current.add(activeTab);
+        settlePanels(activeTab);
+      }
+      return;
+    }
 
     cancelRunning();
     const seq = ++seqRef.current;
@@ -214,6 +249,7 @@ export function PrismTabViewport<T extends string>({
     if (!prevEl || reduceMotion || typeof nextEl.animate !== 'function' || typeof prevEl.animate !== 'function') {
       if (prevEl) resetHiddenPanel(prevEl);
       resetActivePanel(nextEl);
+      paintedTabsRef.current.add(activeTab);
       return;
     }
 
@@ -228,6 +264,7 @@ export function PrismTabViewport<T extends string>({
 
     // 桌面宽屏采用单层极速 GPU 过渡（120ms 纯合成层 transform/opacity，适配 165Hz 独显高刷屏）
     if (compactMotion) {
+      paintedTabsRef.current.add(activeTab);
       resetHiddenPanel(prevEl);
       nextEl.style.willChange = 'transform, opacity';
       const nextAnim =
@@ -256,50 +293,76 @@ export function PrismTabViewport<T extends string>({
       return;
     }
 
+    // 移动端：起跑前先同步对齐两页初始位置与层级，确保边缘相接且零闪烁
     (prevEl.style as PanelStyle).contentVisibility = 'visible';
     prevEl.style.visibility = 'visible';
     prevEl.style.zIndex = '1';
+    prevEl.style.opacity = '1';
     prevEl.style.pointerEvents = 'none';
 
+    if (animation === 'fade') {
+      prevEl.style.willChange = 'transform';
+      prevEl.style.transform = 'scale(1)';
+      nextEl.style.opacity = '0';
+      nextEl.style.willChange = 'transform, opacity';
+      nextEl.style.transform = 'scale(0.988)';
+    } else {
+      prevEl.style.willChange = 'transform';
+      prevEl.style.transform = 'translate3d(0%, 0, 0)';
+      nextEl.style.opacity = '1';
+      nextEl.style.willChange = 'transform';
+      nextEl.style.transform = `translate3d(${dir * 100}%, 0, 0)`;
+    }
+
     const startAnim = () => {
+      rafIdRef.current = null;
       if (seqRef.current !== seq) return;
+      paintedTabsRef.current.add(activeTab);
+
       let prevAnim: Animation;
       let nextAnim: Animation;
 
       if (animation === 'fade') {
         prevEl.style.opacity = '1';
+        prevEl.style.transform = 'scale(1)';
         prevEl.style.willChange = 'transform';
+        nextEl.style.opacity = '0';
+        nextEl.style.transform = 'scale(0.988)';
         nextEl.style.willChange = 'transform, opacity';
 
         prevAnim = prevEl.animate(
           [{ transform: 'scale(1)' }, { transform: 'scale(0.985)' }],
-          { duration: 220, easing: 'ease-in-out', fill: 'forwards' },
+          { duration: 220, easing: 'cubic-bezier(0.2, 0.0, 0, 1.0)', fill: 'forwards' },
         );
         nextAnim = nextEl.animate(
           [
             { opacity: 0, transform: 'scale(0.988)' },
             { opacity: 1, transform: 'scale(1)' },
           ],
-          { duration: 220, easing: 'ease-in-out', fill: 'forwards' },
+          { duration: 220, easing: 'cubic-bezier(0.2, 0.0, 0, 1.0)', fill: 'forwards' },
         );
       } else {
-        prevEl.style.willChange = 'transform, opacity';
+        prevEl.style.opacity = '1';
+        prevEl.style.transform = 'translate3d(0%, 0, 0)';
+        prevEl.style.willChange = 'transform';
         nextEl.style.opacity = '1';
+        nextEl.style.transform = `translate3d(${dir * 100}%, 0, 0)`;
         nextEl.style.willChange = 'transform';
 
+        // 严格 1:1 边缘相接水平平移：无 opacity 变暗、无视差叠层
         prevAnim = prevEl.animate(
           [
-            { transform: 'translate3d(0, 0, 0)', opacity: 1 },
-            { transform: `translate3d(${-dir * 30}%, 0, 0)`, opacity: 0.72 },
+            { transform: 'translate3d(0%, 0, 0)' },
+            { transform: `translate3d(${-dir * 100}%, 0, 0)` },
           ],
-          { duration: 250, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' },
+          { duration: 260, easing: 'cubic-bezier(0.2, 0.0, 0, 1.0)', fill: 'forwards' },
         );
         nextAnim = nextEl.animate(
           [
             { transform: `translate3d(${dir * 100}%, 0, 0)` },
-            { transform: 'translate3d(0, 0, 0)' },
+            { transform: 'translate3d(0%, 0, 0)' },
           ],
-          { duration: 250, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' },
+          { duration: 260, easing: 'cubic-bezier(0.2, 0.0, 0, 1.0)', fill: 'forwards' },
         );
       }
 
@@ -313,14 +376,14 @@ export function PrismTabViewport<T extends string>({
       };
     };
 
-    if (isFirstVisitThisRender) {
-      nextEl.style.transform = animation === 'fade' ? 'scale(0.988)' : `translate3d(${dir * 100}%, 0, 0)`;
-      nextEl.style.opacity = animation === 'fade' ? '0' : '1';
-      requestAnimationFrame(startAnim);
+    // 预热面板或首次绘制面板此前处于 contentVisibility: hidden，先强制完成排版再于下一帧同步起跑
+    void nextEl.offsetWidth;
+    if (typeof requestAnimationFrame === 'function') {
+      rafIdRef.current = requestAnimationFrame(startAnim);
     } else {
       startAnim();
     }
-  }, [activeTab, animation, compactMotion]);
+  }, [activeTab, animation, compactMotion, tabIdsKey, cancelRunning, settlePanels]);
 
   return (
     <div className="relative flex-1 min-h-0 overflow-hidden bg-[rgb(var(--fl-page-bg))]">
@@ -338,7 +401,7 @@ export function PrismTabViewport<T extends string>({
               item.fullHeight
                 ? 'overflow-hidden flex flex-col pt-1'
                 : 'overflow-y-auto overscroll-y-contain'
-            } px-3.5 sm:px-6 safe-pr ${scrollPaddingClass}`}
+            } px-3.5 sm:px-6 safe-pr ${item.paddingClass ?? scrollPaddingClass}`}
           >
             {mounted ? item.content : null}
           </div>
@@ -902,7 +965,7 @@ export const PrismSubpageView: React.FC<{
 /* ==================== Material 3 Expressive 手机端组件体系 ==================== */
 
 /**
- * M3 Flexible Large Top App Bar（渲染为 <header>，随滚动平滑折叠并切换 surfaceContainer 底色）
+ * M3 Top App Bar（渲染为 <header>，统一恒定 64px 高度以消除手机端各板块切换时的垂直跳变）
  */
 export const M3TopAppBar: React.FC<{
   title: string;
@@ -916,22 +979,24 @@ export const M3TopAppBar: React.FC<{
 
   return (
     <header
-      className={`no-print shrink-0 safe-pt w-full transition-[background-color,height] duration-250 ease-m3 ${
+      className={`no-print shrink-0 safe-pt w-full transition-colors duration-250 ease-m3 ${
         scrolled ? 'bg-surfaceContainer' : 'bg-surface'
       }`}
     >
       <div
-        className={`flex justify-between gap-2 px-4 sm:px-6 transition-[min-height,padding] duration-250 ease-m3 ${
-          isCompact ? 'h-16 min-h-[64px] items-center' : 'min-h-[68px] pt-3 pb-3 items-start'
+        className={`flex h-16 min-h-[64px] items-center justify-between gap-2 ${
+          leading ? 'pl-2 pr-2 sm:px-6' : 'px-4 sm:px-6'
         }`}
       >
         {leading && <div className="shrink-0 flex items-center">{leading}</div>}
         <div className="min-w-0 flex-1 flex flex-col justify-center">
           <h1
             className={`truncate text-onSurface transition-[font-size,line-height,letter-spacing] duration-250 ease-m3 ${
-              isCompact
-                ? 'text-[20px] font-semibold leading-7 tracking-tight'
-                : 'text-[28px] font-bold leading-tight tracking-tight'
+              leading
+                ? 'text-center text-[18px] font-bold leading-7 tracking-tight'
+                : isCompact
+                  ? 'text-[20px] font-semibold leading-7 tracking-tight'
+                  : 'text-[22px] font-bold leading-7 tracking-tight'
             }`}
           >
             {title}
@@ -939,7 +1004,7 @@ export const M3TopAppBar: React.FC<{
           {subtitle && (
             <p
               className={`truncate text-[13px] text-onSurfaceVariant transition-[max-height,opacity,margin] duration-200 ease-m3 ${
-                isCompact ? 'max-h-0 opacity-0 mt-0 overflow-hidden' : 'max-h-6 opacity-100 mt-0.5'
+                isCompact ? 'max-h-0 opacity-0 mt-0 overflow-hidden' : 'max-h-5 opacity-100 mt-0.5'
               }`}
             >
               {subtitle}

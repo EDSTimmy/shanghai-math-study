@@ -7,6 +7,8 @@ import {
   Wand2,
   Settings,
   Camera,
+  Menu,
+  SquarePen,
 } from 'lucide-react';
 import appIconUrl from './assets/app-icon.png';
 import { buildDemoSeedData } from './data/demoData';
@@ -149,12 +151,35 @@ const M3ModelChipButton: React.FC<{
   );
 };
 
+const M3TopBarIconButton: React.FC<
+  React.ButtonHTMLAttributes<HTMLButtonElement> & { className?: string }
+> = ({ className = '', children, onPointerDown, ...rest }) => {
+  const { ripples, onPointerDown: triggerRipple } = useM3Ripple();
+  return (
+    <button
+      type="button"
+      {...rest}
+      onPointerDown={(e) => {
+        triggerRipple(e);
+        onPointerDown?.(e);
+      }}
+      className={`m3-icon-btn text-onSurface shrink-0 ${className}`}
+    >
+      <M3RippleLayer ripples={ripples} />
+      <span className="relative z-10 inline-flex items-center justify-center">{children}</span>
+    </button>
+  );
+};
+
 export function App() {
   const [tab, setTab] = useState<TabId>('dashboard');
   const [railExpanded, setRailExpanded] = useState(true);
   const [loading, setLoading] = useState(true);
   const [mistakeSubpageHidden, setMistakeSubpageHidden] = useState(false);
-  const [chatMobileNavVisible, setChatMobileNavVisible] = useState(false);
+  const [chatMobileNavVisible, setChatMobileNavVisible] = useState(true);
+  const [chatHeaderTitle, setChatHeaderTitle] = useState<string | null>(null);
+  const openChatComposerOnEnterRef = useRef(false);
+  const chatActionRef = useRef<{ openDrawer: () => void; newChat: () => void } | null>(null);
   const [headerScrolled, setHeaderScrolled] = useState(false);
   const [fabExtended, setFabExtended] = useState(true);
   const [mistakeNavIntent, setMistakeNavIntent] = useState<MistakeNavIntent | null>(null);
@@ -225,7 +250,11 @@ export function App() {
       setMistakeSubpageHidden(false);
     }
     if (tab === 'chat') {
-      setChatMobileNavVisible(false);
+      if (openChatComposerOnEnterRef.current) {
+        openChatComposerOnEnterRef.current = false;
+      } else {
+        setChatMobileNavVisible(true);
+      }
     }
     setHeaderScrolled(false);
     setFabExtended(true);
@@ -954,6 +983,7 @@ export function App() {
       shanghaiSolutionMd: m.shanghaiSolutionMd,
       finalAnswer: m.finalAnswer || '',
     });
+    openChatComposerOnEnterRef.current = true;
     setChatMobileNavVisible(false);
     setTab('chat');
   }, []);
@@ -1946,6 +1976,9 @@ export function App() {
         isTabActive={chatTabActive}
         isMobilePortrait={!isLandscapeOrTablet}
         mobileNavVisible={chatMobileNavVisible}
+        externalTopBar={isAndroid && !isLandscapeOrTablet}
+        externalActionRef={chatActionRef}
+        onActiveTitleChange={setChatHeaderTitle}
         topBarHandlesSafeArea={isAndroid && !isLandscapeOrTablet && !hasQueueBanner}
         onToggleMobileNav={setChatMobileNavVisible}
         pendingMistakeContext={pendingMistakeForChat}
@@ -2030,14 +2063,50 @@ export function App() {
     ],
   );
 
+  const isMobilePortraitAndroid = isAndroid && !isLandscapeOrTablet;
+
   const tabEntries = useMemo(() => {
-    const all: Array<{ id: TabId; content: React.ReactNode; fullHeight?: boolean }> = [
-      { id: 'dashboard' as TabId, content: dashboardContent },
+    const all: Array<{
+      id: TabId;
+      content: React.ReactNode;
+      fullHeight?: boolean;
+      paddingClass?: string;
+    }> = [
+      {
+        id: 'dashboard' as TabId,
+        content: dashboardContent,
+        paddingClass: isMobilePortraitAndroid ? 'pb-28' : isAndroid ? 'pb-6' : undefined,
+      },
       { id: 'papers' as TabId, content: papersContent },
-      { id: 'mistakes' as TabId, content: mistakesContent },
-      { id: 'chat' as TabId, content: chatContent, fullHeight: true },
+      {
+        id: 'mistakes' as TabId,
+        content: mistakesContent,
+        paddingClass: isMobilePortraitAndroid
+          ? mistakeSubpageHidden
+            ? 'pb-6'
+            : 'pb-28'
+          : isAndroid
+            ? 'pb-6'
+            : undefined,
+      },
+      {
+        id: 'chat' as TabId,
+        content: chatContent,
+        fullHeight: true,
+        paddingClass: isMobilePortraitAndroid
+          ? chatMobileNavVisible
+            ? 'pb-1'
+            : 'safe-pb'
+          : isAndroid
+            ? 'pb-6'
+            : undefined,
+      },
       { id: 'practice' as TabId, content: practiceContent },
-      { id: 'settings' as TabId, content: settingsContent },
+      {
+        id: 'settings' as TabId,
+        content: settingsContent,
+        paddingClass: isAndroid ? 'pb-6' : undefined,
+      },
     ];
     return isAndroid
       ? all.filter(
@@ -2050,6 +2119,9 @@ export function App() {
       : all;
   }, [
     isAndroid,
+    isMobilePortraitAndroid,
+    mistakeSubpageHidden,
+    chatMobileNavVisible,
     dashboardContent,
     papersContent,
     mistakesContent,
@@ -2137,7 +2209,8 @@ export function App() {
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* 顶栏：手机端使用 M3TopAppBar，桌面端 100% 保持原 FlClash 极简顶栏 */}
         {(() => {
-          const hideOuterHeader = !isLandscapeOrTablet && tab === 'chat';
+          const hideOuterHeader = isAndroid ? false : !isLandscapeOrTablet && tab === 'chat';
+          const isMobilePortraitChat = isAndroid && !isLandscapeOrTablet && tab === 'chat';
           return (
             <div
               aria-hidden={hideOuterHeader}
@@ -2150,14 +2223,35 @@ export function App() {
               <div className="overflow-hidden">
                 {isAndroid ? (
                   <M3TopAppBar
-                    title={TAB_TITLES[tab]}
+                    title={isMobilePortraitChat ? chatHeaderTitle || '对话' : TAB_TITLES[tab]}
                     scrolled={headerScrolled}
-                    large={!isLandscapeOrTablet}
+                    large={!isLandscapeOrTablet && !isMobilePortraitChat}
+                    leading={
+                      isMobilePortraitChat ? (
+                        <M3TopBarIconButton
+                          aria-label="打开历史对话抽屉"
+                          title="打开历史对话抽屉"
+                          onClick={() => chatActionRef.current?.openDrawer()}
+                        >
+                          <Menu className="w-6 h-6" />
+                        </M3TopBarIconButton>
+                      ) : undefined
+                    }
                     trailing={
-                      <M3ModelChipButton
-                        label={activeModelChipLabel}
-                        onClick={() => setTab('settings')}
-                      />
+                      isMobilePortraitChat ? (
+                        <M3TopBarIconButton
+                          aria-label="新建对话"
+                          title="新建对话"
+                          onClick={() => chatActionRef.current?.newChat()}
+                        >
+                          <SquarePen className="w-5 h-5" />
+                        </M3TopBarIconButton>
+                      ) : (
+                        <M3ModelChipButton
+                          label={activeModelChipLabel}
+                          onClick={() => setTab('settings')}
+                        />
+                      )
                     }
                   />
                 ) : (
@@ -2207,11 +2301,7 @@ export function App() {
         {hasQueueBanner && (
           <div
             className={`no-print shrink-0 px-3.5 sm:px-6 pb-2 ${
-              !isLandscapeOrTablet && tab === 'chat'
-                ? isAndroid
-                  ? 'safe-pt pt-2'
-                  : 'pt-2'
-                : ''
+              !isAndroid && !isLandscapeOrTablet && tab === 'chat' ? 'pt-2' : ''
             }`}
           >
             <AnalysisQueueBar

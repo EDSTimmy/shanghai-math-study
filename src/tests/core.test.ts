@@ -1584,4 +1584,53 @@ describe('手机端 Material 3 Expressive 动态色彩与源码规范', () => {
     expect(divideViolations).toEqual([]);
     expect(opacityViolations).toEqual([]);
   });
+
+  it('PrismTabViewport 移动端 slide 使用 1:1 水平平移且 M3TopAppBar 保持恒定 64px 高度', async () => {
+    const fsSpec = 'node:' + 'fs';
+    const pathSpec = 'node:' + 'path';
+    const urlSpec = 'node:' + 'url';
+    const fs = (await import(/* @vite-ignore */ fsSpec)) as {
+      readFileSync: (file: string, enc: string) => string;
+    };
+    const path = (await import(/* @vite-ignore */ pathSpec)) as {
+      join: (...parts: string[]) => string;
+    };
+    const url = (await import(/* @vite-ignore */ urlSpec)) as {
+      fileURLToPath: (u: URL) => string;
+    };
+
+    const srcDir = url.fileURLToPath(new URL('..', import.meta.url));
+    const prismSrc = fs.readFileSync(path.join(srcDir, 'components', 'PrismUI.tsx'), 'utf8');
+
+    expect(prismSrc).toContain('translate3d(${-dir * 100}%, 0, 0)');
+    expect(prismSrc).toContain('translate3d(${dir * 100}%, 0, 0)');
+    expect(prismSrc).not.toContain('-dir * 30');
+    expect(prismSrc).toContain('h-16 min-h-[64px] items-center');
+  });
+
+  it('App.tsx 与 ChatPage.tsx 默认显示主导航栏、折叠对话框并保留错题带入展开逻辑', async () => {
+    const fsSpec = 'node:' + 'fs';
+    const pathSpec = 'node:' + 'path';
+    const urlSpec = 'node:' + 'url';
+    const fs = (await import(/* @vite-ignore */ fsSpec)) as {
+      readFileSync: (file: string, enc: string) => string;
+    };
+    const path = (await import(/* @vite-ignore */ pathSpec)) as {
+      join: (...parts: string[]) => string;
+    };
+    const url = (await import(/* @vite-ignore */ urlSpec)) as {
+      fileURLToPath: (u: URL) => string;
+    };
+
+    const srcDir = url.fileURLToPath(new URL('..', import.meta.url));
+    const appSrc = fs.readFileSync(path.join(srcDir, 'App.tsx'), 'utf8');
+    const chatSrc = fs.readFileSync(path.join(srcDir, 'pages', 'ChatPage.tsx'), 'utf8');
+
+    expect(appSrc).toContain('useState(true)');
+    expect(appSrc).toMatch(
+      /const \[chatMobileNavVisible, setChatMobileNavVisible\] = useState\(true\);/,
+    );
+    expect(appSrc).toContain('openChatComposerOnEnterRef');
+    expect(chatSrc).toContain('mobileNavVisible = true');
+  });
 });
