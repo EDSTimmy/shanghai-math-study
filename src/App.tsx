@@ -42,7 +42,11 @@ import { buildScientificProfile, KpMasteryState } from './engine/bktDag';
 import { FsrsRating } from './engine/fsrs';
 import { QuestionBankItem } from './engine/irtPaperBuilder';
 import { applyMaterialYouTheme } from './theme/materialYou';
+import { M3RippleLayer, useM3Ripple } from './components/M3Ripple';
 import {
+  M3ExtendedFab,
+  M3NavigationBar,
+  M3TopAppBar,
   PrismNavItem,
   PrismNavigationBar,
   PrismNavigationDock,
@@ -127,12 +131,32 @@ const TAB_TITLES: Record<TabId, string> = {
   settings: '设置',
 };
 
+const M3ModelChipButton: React.FC<{
+  label: string;
+  onClick: () => void;
+}> = ({ label, onClick }) => {
+  const { ripples, onPointerDown } = useM3Ripple();
+  return (
+    <button
+      type="button"
+      onPointerDown={onPointerDown}
+      onClick={onClick}
+      className="min-h-[40px] px-3.5 rounded-full bg-surfaceContainerHigh text-[12px] font-semibold text-onSurfaceVariant shrink-0 max-w-[160px] inline-flex items-center m3-state"
+    >
+      <M3RippleLayer ripples={ripples} />
+      <span className="relative z-10 truncate">{label}</span>
+    </button>
+  );
+};
+
 export function App() {
   const [tab, setTab] = useState<TabId>('dashboard');
   const [railExpanded, setRailExpanded] = useState(true);
   const [loading, setLoading] = useState(true);
   const [mistakeSubpageHidden, setMistakeSubpageHidden] = useState(false);
   const [chatMobileNavVisible, setChatMobileNavVisible] = useState(false);
+  const [headerScrolled, setHeaderScrolled] = useState(false);
+  const [fabExtended, setFabExtended] = useState(true);
   const [mistakeNavIntent, setMistakeNavIntent] = useState<MistakeNavIntent | null>(null);
   const [practiceNavTarget, setPracticeNavTarget] = useState<{ setId: string; nonce: number } | null>(
     null,
@@ -203,7 +227,20 @@ export function App() {
     if (tab === 'chat') {
       setChatMobileNavVisible(false);
     }
+    setHeaderScrolled(false);
+    setFabExtended(true);
   }, [isAndroid, tab]);
+
+  const handleActiveScroll = useCallback((scrollTop: number, deltaY: number) => {
+    setHeaderScrolled(scrollTop > 8);
+    if (tabRef.current === 'dashboard' || tabRef.current === 'mistakes') {
+      if (deltaY > 6 && scrollTop > 40) {
+        setFabExtended(false);
+      } else if (deltaY < -4 || scrollTop <= 24) {
+        setFabExtended(true);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     return registerBackHandler(20, () => {
@@ -220,7 +257,7 @@ export function App() {
       try {
         const loaded = await repository.loadAll();
         setSnapshot(loaded);
-        applyMaterialYouTheme(loaded.settings.theme);
+        applyMaterialYouTheme(loaded.settings.theme, { useM3Mobile: isAndroid });
         try {
           const pendingJobs = await repository.loadPendingQueueJobs();
           if (pendingJobs.length > 0) {
@@ -251,8 +288,8 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    applyMaterialYouTheme(snapshot.settings.theme);
-  }, [snapshot.settings.theme]);
+    applyMaterialYouTheme(snapshot.settings.theme, { useM3Mobile: isAndroid });
+  }, [snapshot.settings.theme, isAndroid]);
 
   useEffect(() => {
     if (isAndroid || !isTauriRuntime() || loading) return;
@@ -878,6 +915,11 @@ export function App() {
     });
     setTab('mistakes');
   }, []);
+
+  const handleOpenMistakeComposer = useCallback(
+    () => handleNavigateMistakes({ openComposer: true }),
+    [handleNavigateMistakes],
+  );
 
   const handleSaveChatSession = useCallback(async (session: ChatSession) => {
     await repository.saveChatSession(session);
@@ -1894,6 +1936,8 @@ export function App() {
     ],
   );
 
+  const hasQueueBanner = queueJobs.length > 0 || globalTask.status !== 'idle';
+
   const chatContent = useMemo(
     () => (
       <ChatPage
@@ -1902,6 +1946,7 @@ export function App() {
         isTabActive={chatTabActive}
         isMobilePortrait={!isLandscapeOrTablet}
         mobileNavVisible={chatMobileNavVisible}
+        topBarHandlesSafeArea={isAndroid && !isLandscapeOrTablet && !hasQueueBanner}
         onToggleMobileNav={setChatMobileNavVisible}
         pendingMistakeContext={pendingMistakeForChat}
         onConsumePendingMistake={() => setPendingMistakeForChat(null)}
@@ -1915,6 +1960,8 @@ export function App() {
       snapshot.chatSessions,
       chatTabActive,
       isLandscapeOrTablet,
+      isAndroid,
+      hasQueueBanner,
       chatMobileNavVisible,
       pendingMistakeForChat,
       handleSaveChatSession,
@@ -2012,6 +2059,20 @@ export function App() {
   ]);
 
   if (loading) {
+    if (isAndroid) {
+      return (
+        <div className="h-full flex items-center justify-center bg-surface text-onSurface">
+          <div className="text-center space-y-3">
+            <img
+              src={appIconUrl}
+              alt="沪数研习"
+              className="w-16 h-16 rounded-[14px] mx-auto object-cover"
+            />
+            <p className="text-[14px] text-onSurfaceVariant">正在加载沪数研习工作台...</p>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="h-full flex items-center justify-center bg-[rgb(var(--fl-page-bg))] text-onSurface">
         <div className="text-center space-y-2.5">
@@ -2026,8 +2087,33 @@ export function App() {
     );
   }
 
+  const activeModelChipLabel = (
+    tab === 'chat'
+      ? activeChatSelSummary
+      : tab === 'practice'
+        ? activeVariantSelSummary
+        : activeMistakeSelSummary
+  ).modelLabel;
+
+  const effectiveHideBottomNav =
+    !isLandscapeOrTablet &&
+    ((tab === 'mistakes' && mistakeSubpageHidden) ||
+      (tab === 'chat' && !chatMobileNavVisible));
+
+  const showExtendedFab =
+    isAndroid &&
+    !isLandscapeOrTablet &&
+    !effectiveHideBottomNav &&
+    (tab === 'dashboard' || (tab === 'mistakes' && !mistakeSubpageHidden));
+
   return (
-    <div className="h-full flex bg-[rgb(var(--fl-page-bg))] text-onSurface overflow-hidden safe-pt">
+    <div
+      className={
+        isAndroid
+          ? 'h-full flex bg-surface text-onSurface overflow-hidden'
+          : 'h-full flex bg-[rgb(var(--fl-page-bg))] text-onSurface overflow-hidden safe-pt'
+      }
+    >
       {/* 桌面端 & 安卓横屏：FlClash prism_ui 左侧 Sidebar */}
       {isLandscapeOrTablet && (
         <PrismSidebar
@@ -2048,8 +2134,8 @@ export function App() {
       )}
 
       {/* 主内容区 */}
-      <div className="flex-1 flex flex-col min-w-0 h-full">
-        {/* FlClash 极简顶栏（移动端竖屏切至对话页时平滑折叠隐藏，彻底消除单帧跳变硬切） */}
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        {/* 顶栏：手机端使用 M3TopAppBar，桌面端 100% 保持原 FlClash 极简顶栏 */}
         {(() => {
           const hideOuterHeader = !isLandscapeOrTablet && tab === 'chat';
           return (
@@ -2062,58 +2148,76 @@ export function App() {
               }`}
             >
               <div className="overflow-hidden">
-                <header className="px-4 sm:px-6 pt-3 pb-2.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {!isLandscapeOrTablet && (
-                      <img
-                        src={appIconUrl}
-                        alt="沪数研习"
-                        className="w-8 h-8 rounded-[10px] bg-white p-1 border border-outlineVariant/35 shrink-0 object-contain"
+                {isAndroid ? (
+                  <M3TopAppBar
+                    title={TAB_TITLES[tab]}
+                    scrolled={headerScrolled}
+                    large={!isLandscapeOrTablet}
+                    trailing={
+                      <M3ModelChipButton
+                        label={activeModelChipLabel}
+                        onClick={() => setTab('settings')}
                       />
-                    )}
-                    <div className="min-w-0">
-                      <h1 className="text-lg sm:text-xl font-extrabold tracking-tight truncate leading-tight">
-                        {TAB_TITLES[tab]}
-                      </h1>
+                    }
+                  />
+                ) : (
+                  <header className="px-4 sm:px-6 pt-3 pb-2.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {!isLandscapeOrTablet && (
+                        <img
+                          src={appIconUrl}
+                          alt="沪数研习"
+                          className="w-8 h-8 rounded-[10px] bg-white p-1 border border-outlineVariant/35 shrink-0 object-contain"
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <h1 className="text-lg sm:text-xl font-extrabold tracking-tight truncate leading-tight">
+                          {TAB_TITLES[tab]}
+                        </h1>
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    {!isLandscapeOrTablet && tab !== 'mistakes' && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!isLandscapeOrTablet && tab !== 'mistakes' && (
+                        <button
+                          type="button"
+                          onClick={() => setTab('mistakes')}
+                          className="w-9 h-9 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 flex items-center justify-center text-primary fl-pressable"
+                          title="快速拍照录错题"
+                        >
+                          <Camera className="w-4 h-4" />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => setTab('mistakes')}
-                        className="w-9 h-9 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 flex items-center justify-center text-primary fl-pressable"
-                        title="快速拍照录错题"
+                        onClick={() => setTab('settings')}
+                        className="px-3 py-1.5 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 hover:bg-[rgb(var(--fl-block-bg))] text-[11px] font-semibold text-onSurfaceVariant shrink-0 fl-pressable max-w-[160px] truncate"
                       >
-                        <Camera className="w-4 h-4" />
+                        {activeModelChipLabel}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setTab('settings')}
-                      className="px-3 py-1.5 rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 hover:bg-[rgb(var(--fl-block-bg))] text-[11px] font-semibold text-onSurfaceVariant shrink-0 fl-pressable max-w-[160px] truncate"
-                    >
-                      {(tab === 'chat'
-                        ? activeChatSelSummary
-                        : tab === 'practice'
-                          ? activeVariantSelSummary
-                          : activeMistakeSelSummary
-                      ).modelLabel}
-                    </button>
-                  </div>
-                </header>
+                    </div>
+                  </header>
+                )}
               </div>
             </div>
           );
         })()}
 
         {/* 全局固定队列摘要条（替换原单一任务条；支持点开详情抽屉进行取消解析、拖拽排序） */}
-        {(queueJobs.length > 0 || globalTask.status !== 'idle') && (
-          <div className={`no-print shrink-0 px-3.5 sm:px-6 pb-2 ${!isLandscapeOrTablet && tab === 'chat' ? 'pt-2' : ''}`}>
+        {hasQueueBanner && (
+          <div
+            className={`no-print shrink-0 px-3.5 sm:px-6 pb-2 ${
+              !isLandscapeOrTablet && tab === 'chat'
+                ? isAndroid
+                  ? 'safe-pt pt-2'
+                  : 'pt-2'
+                : ''
+            }`}
+          >
             <AnalysisQueueBar
               jobs={queueJobs}
               fallbackTask={globalTask}
+              isMobileApp={isAndroid}
               onCancelJob={handleCancelJob}
               onMoveJob={handleMoveJob}
               onReorderQueued={handleReorderQueued}
@@ -2133,17 +2237,17 @@ export function App() {
 
         {/* 主视口：60fps GPU 过渡动画 + 空闲预热错题本 + 全板块保活 */}
         {(() => {
-          const effectiveHideBottomNav =
-            !isLandscapeOrTablet &&
-            ((tab === 'mistakes' && mistakeSubpageHidden) ||
-              (tab === 'chat' && !chatMobileNavVisible));
           const viewportPad =
             !isLandscapeOrTablet && tab === 'chat' && effectiveHideBottomNav
               ? 'safe-pb'
               : !isLandscapeOrTablet && !effectiveHideBottomNav
-                ? floatingNav
-                  ? 'pb-28'
-                  : 'pb-20'
+                ? isAndroid
+                  ? showExtendedFab
+                    ? 'pb-28'
+                    : 'pb-24'
+                  : floatingNav
+                    ? 'pb-28'
+                    : 'pb-20'
                 : 'pb-6';
           return (
             <>
@@ -2154,11 +2258,19 @@ export function App() {
                 compactMotion={isLandscapeOrTablet}
                 prewarmIds={isAndroid ? ['mistakes', 'chat', 'settings'] : ['mistakes']}
                 scrollPaddingClass={viewportPad}
+                onActiveScroll={isAndroid ? handleActiveScroll : undefined}
               />
 
-              {/* 移动端竖屏：底部胶囊或经典底栏 */}
+              {/* 移动端竖屏：手机端统一使用 M3NavigationBar，桌面端保留原底栏 */}
               {!isLandscapeOrTablet &&
-                (floatingNav ? (
+                (isAndroid ? (
+                  <M3NavigationBar
+                    items={navItems}
+                    activeId={tab}
+                    onSelect={setTab}
+                    hidden={effectiveHideBottomNav}
+                  />
+                ) : floatingNav ? (
                   <PrismNavigationDock
                     items={navItems}
                     activeId={tab}
@@ -2180,6 +2292,7 @@ export function App() {
       <ClipboardBridgeSheet
         open={Boolean(clipboardFallbackJob)}
         packet={clipboardPacketForFallback}
+        isMobileApp={isAndroid}
         onClose={() => setClipboardFallbackJob(null)}
         onSubmitJsonText={async (raw) => {
           if (!clipboardFallbackJob) return;
@@ -2245,6 +2358,16 @@ export function App() {
         }}
       />
       </div>
+
+      {/* 手机竖屏 M3 Extended FAB：概览与错题本主页一键录错题 */}
+      {showExtendedFab && (
+        <M3ExtendedFab
+          label="录错题"
+          icon={Camera}
+          extended={fabExtended}
+          onClick={handleOpenMistakeComposer}
+        />
+      )}
     </div>
   );
 }

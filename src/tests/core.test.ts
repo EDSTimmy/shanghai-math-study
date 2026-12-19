@@ -78,6 +78,12 @@ import {
   PAPER_PAGE_BATCH_SIZE,
   sliceVisibleQuestions,
 } from '../pages/PapersPage';
+import {
+  applyMaterialYouTheme,
+  generateM3ColorTokens,
+  normalizeMobileThemePreference,
+  type ThemeStyleVariant,
+} from '../theme/materialYou';
 
 describe('上海高考数学知识体系完整性校验', () => {
   it('包含 14 大模块与 64 个唯一二级考点且 DAG 边全部有效', () => {
@@ -1356,5 +1362,226 @@ describe('手机端队列等待模式（waiting 状态计数、调序纯函数�
         });
       }
     }
+  });
+});
+
+describe('手机端 Material 3 Expressive 动态色彩与源码规范', () => {
+  const luminance = (rgbTriple: string): number => {
+    const [r, g, b] = rgbTriple.trim().split(/\s+/).map(Number);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+
+  it('三种动态风格在深浅模式下均生成 5 级亮度严格单调的 surfaceContainer 阶梯且非纯白纯黑', () => {
+    const styles: ThemeStyleVariant[] = ['tonal_spot', 'expressive', 'vibrant'];
+    for (const style of styles) {
+      for (const isDark of [false, true]) {
+        const tokens = generateM3ColorTokens('#3B82F6', isDark, style);
+        const tiers = [
+          tokens.surfaceContainerLowest,
+          tokens.surfaceContainerLow,
+          tokens.surfaceContainer,
+          tokens.surfaceContainerHigh,
+          tokens.surfaceContainerHighest,
+        ];
+        for (const tier of tiers) {
+          expect(tier).toMatch(/^\d+\s+\d+\s+\d+$/);
+        }
+        const lums = tiers.map(luminance);
+        for (let i = 0; i < lums.length - 1; i += 1) {
+          if (isDark) {
+            expect(lums[i]).toBeLessThan(lums[i + 1]);
+          } else {
+            expect(lums[i]).toBeGreaterThan(lums[i + 1]);
+          }
+        }
+        if (isDark) {
+          expect(tokens.surface).not.toBe('0 0 0');
+        } else {
+          expect(tokens.surface).not.toBe('255 255 255');
+        }
+      }
+    }
+  });
+
+  it('normalizeMobileThemePreference 无损迁移桌面旧值并保留有效手机端偏好', () => {
+    expect(normalizeMobileThemePreference({ seedId: 'sky', mode: 'amoled' })).toEqual({
+      seedId: 'cobalt',
+      mode: 'dark',
+      style: 'tonal_spot',
+      tabAnimation: 'slide',
+    });
+
+    expect(
+      normalizeMobileThemePreference({
+        seedId: 'teal',
+        mode: 'light',
+        style: 'expressive',
+        tabAnimation: 'fade',
+      }),
+    ).toEqual({
+      seedId: 'teal',
+      mode: 'light',
+      style: 'expressive',
+      tabAnimation: 'fade',
+    });
+
+    expect(
+      normalizeMobileThemePreference({
+        seedId: 'emerald',
+        mode: 'system',
+        style: 'vibrant',
+        tabAnimation: 'slide',
+      }),
+    ).toEqual({
+      seedId: 'emerald',
+      mode: 'system',
+      style: 'vibrant',
+      tabAnimation: 'slide',
+    });
+  });
+
+  it('applyMaterialYouTheme 按 useM3Mobile 正确隔离 m3-mobile 变量与原生系统栏桥接', () => {
+    const classSet = new Set<string>();
+    const styleMap = new Map<string, string>();
+    const systemBarCalls: Array<[boolean, string]> = [];
+
+    const mockRoot = {
+      classList: {
+        add: (cls: string) => classSet.add(cls),
+        remove: (cls: string) => classSet.delete(cls),
+        contains: (cls: string) => classSet.has(cls),
+        toggle: (cls: string, force?: boolean) => {
+          const next = force ?? !classSet.has(cls);
+          if (next) classSet.add(cls);
+          else classSet.delete(cls);
+          return next;
+        },
+      },
+      style: {
+        colorScheme: '',
+        setProperty: (key: string, val: string) => styleMap.set(key, val),
+        removeProperty: (key: string) => styleMap.delete(key),
+        getPropertyValue: (key: string) => styleMap.get(key) ?? '',
+      },
+    };
+
+    const mockDocument = { documentElement: mockRoot };
+    const mockWindow = {
+      matchMedia: () => ({ matches: false }),
+      MathStudySystemBars: {
+        setSystemBars: (isLight: boolean, bgHex: string) => {
+          systemBarCalls.push([isLight, bgHex]);
+        },
+      },
+    };
+
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    Object.defineProperty(globalThis, 'document', {
+      value: mockDocument,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: mockWindow,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      applyMaterialYouTheme(
+        { seedId: 'cobalt', mode: 'dark', style: 'expressive' },
+        { useM3Mobile: true },
+      );
+      expect(mockRoot.classList.contains('m3-mobile')).toBe(true);
+      expect(mockRoot.classList.contains('dark')).toBe(true);
+      expect(mockRoot.style.colorScheme).toBe('dark');
+      expect(mockRoot.style.getPropertyValue('--md-surface-container-highest')).toMatch(
+        /^\d+\s+\d+\s+\d+$/,
+      );
+      expect(mockRoot.style.getPropertyValue('--sem-sage-bg')).toMatch(/^\d+\s+\d+\s+\d+$/);
+      expect(systemBarCalls).toHaveLength(1);
+      expect(systemBarCalls[0][0]).toBe(false);
+      expect(systemBarCalls[0][1]).toMatch(/^#[0-9a-f]{6}$/i);
+
+      systemBarCalls.length = 0;
+      applyMaterialYouTheme({ seedId: 'sky', mode: 'amoled' }, { useM3Mobile: false });
+      expect(mockRoot.classList.contains('m3-mobile')).toBe(false);
+      expect(mockRoot.classList.contains('dark')).toBe(true);
+      expect(mockRoot.style.colorScheme).toBe('dark');
+      expect(mockRoot.style.getPropertyValue('--md-surface')).toBe('0 0 0');
+      expect(mockRoot.style.getPropertyValue('--md-primary')).toBe('56 189 248');
+      expect(mockRoot.style.getPropertyValue('--sem-sage-bg')).toBe('');
+      expect(systemBarCalls).toHaveLength(0);
+    } finally {
+      Object.defineProperty(globalThis, 'document', {
+        value: prevDocument,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, 'window', {
+        value: prevWindow,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('src/ 生产源码零 divide-outlineVariant 且零非 5 倍数 Tailwind 颜色透明度后缀', async () => {
+    const fsSpec = 'node:' + 'fs';
+    const pathSpec = 'node:' + 'path';
+    const urlSpec = 'node:' + 'url';
+    const fs = (await import(/* @vite-ignore */ fsSpec)) as {
+      readdirSync: (
+        dir: string,
+        opts: { withFileTypes: true },
+      ) => Array<{ name: string; isDirectory: () => boolean }>;
+      readFileSync: (file: string, enc: string) => string;
+    };
+    const path = (await import(/* @vite-ignore */ pathSpec)) as {
+      join: (...parts: string[]) => string;
+    };
+    const url = (await import(/* @vite-ignore */ urlSpec)) as {
+      fileURLToPath: (u: URL) => string;
+    };
+
+    const srcDir = url.fileURLToPath(new URL('..', import.meta.url));
+    const testsDir = path.join(srcDir, 'tests');
+    const files: string[] = [];
+
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (full === testsDir) continue;
+          walk(full);
+        } else if (/\.(ts|tsx|css)$/.test(entry.name)) {
+          files.push(full);
+        }
+      }
+    };
+    walk(srcDir);
+    expect(files.length).toBeGreaterThan(0);
+
+    const divideViolations: string[] = [];
+    const opacityViolations: string[] = [];
+    const colorOpacityRe =
+      /\b(?:bg|text|border|divide|ring|from|to|via)-(?:(?:on)?(?:primary|secondary|tertiary|surface|outline|error)|black|white|slate|sky|emerald|amber|rose|indigo|violet|teal|cyan|gray|zinc|neutral|stone|red|green|blue|yellow|orange|purple|pink)[a-zA-Z0-9_-]*\/(\d+)(?!\d)/gi;
+
+    for (const file of files) {
+      const content = fs.readFileSync(file, 'utf8');
+      if (content.includes('divide-outlineVariant')) {
+        divideViolations.push(file);
+      }
+      for (const m of content.matchAll(colorOpacityRe)) {
+        const alpha = Number(m[1]);
+        if (alpha % 5 !== 0) {
+          opacityViolations.push(`${file}: ${m[0]}`);
+        }
+      }
+    }
+
+    expect(divideViolations).toEqual([]);
+    expect(opacityViolations).toEqual([]);
   });
 });

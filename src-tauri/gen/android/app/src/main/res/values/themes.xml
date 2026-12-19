@@ -2,5 +2,6 @@
     <!-- Base application theme. -->
     <style name="Theme.mathstudy" parent="Theme.Material3.DayNight.NoActionBar">
         <!-- Customize your theme here. -->
+        <item name="android:windowBackground">#111318</item>
     </style>
 </resources>

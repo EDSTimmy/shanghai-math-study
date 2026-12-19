@@ -33,6 +33,54 @@ import { MathContent } from '../components/MathContent';
 import { ZoomableImage } from '../components/ImageLightbox';
 import { ModelCascadePicker } from '../components/ModelCascadePicker';
 import { registerBackHandler } from '../utils/backNavigation';
+import { M3RippleLayer, useM3Ripple } from '../components/M3Ripple';
+import {
+  ExpressiveScallopBadge,
+  M3SegmentedList,
+  M3SegmentedListItem,
+} from '../components/PrismUI';
+
+const M3ChatIconButton: React.FC<
+  React.ButtonHTMLAttributes<HTMLButtonElement> & { className?: string }
+> = ({ className = '', children, onPointerDown, ...rest }) => {
+  const { ripples, onPointerDown: triggerRipple } = useM3Ripple();
+  return (
+    <button
+      type="button"
+      {...rest}
+      onPointerDown={(e) => {
+        triggerRipple(e);
+        onPointerDown?.(e);
+      }}
+      className={`m3-state ${className}`}
+    >
+      <M3RippleLayer ripples={ripples} />
+      <span className="relative z-10 inline-flex items-center justify-center gap-1.5">
+        {children}
+      </span>
+    </button>
+  );
+};
+
+const M3ChatRippleChip: React.FC<
+  React.ButtonHTMLAttributes<HTMLButtonElement> & { className?: string; innerClassName?: string }
+> = ({ className = '', innerClassName = 'block w-full text-left', children, onPointerDown, ...rest }) => {
+  const { ripples, onPointerDown: triggerRipple } = useM3Ripple();
+  return (
+    <button
+      type="button"
+      {...rest}
+      onPointerDown={(e) => {
+        triggerRipple(e);
+        onPointerDown?.(e);
+      }}
+      className={`m3-state ${className}`}
+    >
+      <M3RippleLayer ripples={ripples} />
+      <span className={`relative z-10 ${innerClassName}`}>{children}</span>
+    </button>
+  );
+};
 
 interface ChatPageProps {
   aiSettings: AiSettings;
@@ -40,6 +88,7 @@ interface ChatPageProps {
   isTabActive: boolean;
   isMobilePortrait?: boolean;
   mobileNavVisible?: boolean;
+  topBarHandlesSafeArea?: boolean;
   onToggleMobileNav?: (showNav: boolean) => void;
   pendingMistakeContext?: ChatMistakePayload | null;
   onConsumePendingMistake?: () => void;
@@ -125,6 +174,7 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
   isTabActive,
   isMobilePortrait = false,
   mobileNavVisible = false,
+  topBarHandlesSafeArea = false,
   onToggleMobileNav,
   pendingMistakeContext = null,
   onConsumePendingMistake,
@@ -482,114 +532,229 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
               }`}
             />
             <aside
-              className={`relative z-10 w-[82vw] max-w-[320px] h-full bg-[rgb(var(--fl-page-bg))] border-r border-outlineVariant/40 shadow-2xl flex flex-col safe-pt safe-pb transition-transform duration-250 ease-out will-change-transform ${
-                drawerVisible ? 'translate-x-0' : '-translate-x-full'
-              }`}
+              className={
+                isMobilePortrait
+                  ? `relative z-10 w-[84vw] max-w-[320px] h-full bg-surfaceContainerLow flex flex-col safe-pt safe-pb transition-transform duration-250 ease-m3 will-change-transform ${
+                      drawerVisible ? 'translate-x-0' : '-translate-x-full'
+                    }`
+                  : `relative z-10 w-[82vw] max-w-[320px] h-full bg-[rgb(var(--fl-page-bg))] border-r border-outlineVariant/40 shadow-2xl flex flex-col safe-pt safe-pb transition-transform duration-250 ease-out will-change-transform ${
+                      drawerVisible ? 'translate-x-0' : '-translate-x-full'
+                    }`
+              }
             >
-              {/* 抽屉顶部搜索 + 关闭 */}
-              <div className="px-3.5 pt-3 pb-2.5 flex items-center gap-2">
-                <div className="flex-1 min-w-0 relative">
-                  <Search className="w-4 h-4 text-onSurfaceVariant absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    value={drawerSearch}
-                    onChange={(e) => setDrawerSearch(e.target.value)}
-                    placeholder="搜索历史对话..."
-                    className="w-full rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 pl-9 pr-8 py-2 text-xs text-onSurface placeholder:text-onSurfaceVariant/75 focus:outline-none focus:border-primary"
-                  />
-                  {drawerSearch && (
+              {isMobilePortrait ? (
+                <>
+                  {/* 手机端纯 Tonal 搜索栏 + 48×48 关闭按钮 */}
+                  <div className="px-3.5 pt-3 pb-2.5 flex items-center gap-2">
+                    <div className="flex-1 min-w-0 relative">
+                      <Search className="w-5 h-5 text-onSurfaceVariant absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        value={drawerSearch}
+                        onChange={(e) => setDrawerSearch(e.target.value)}
+                        placeholder="搜索历史对话..."
+                        className="w-full h-12 rounded-full bg-surfaceContainerHigh pl-10 pr-10 text-[14px] text-onSurface placeholder:text-onSurfaceVariant focus:outline-none focus:ring-2 focus:ring-primary/40"
+                      />
+                      {drawerSearch && (
+                        <button
+                          type="button"
+                          aria-label="清除搜索"
+                          onClick={() => setDrawerSearch('')}
+                          className="w-10 h-10 rounded-full text-onSurfaceVariant flex items-center justify-center absolute right-1 top-1/2 -translate-y-1/2"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                    <M3ChatIconButton
+                      onClick={() => setDrawerOpen(false)}
+                      aria-label="关闭历史抽屉"
+                      className="m3-icon-btn text-onSurfaceVariant shrink-0"
+                    >
+                      <X className="w-5 h-5" />
+                    </M3ChatIconButton>
+                  </div>
+
+                  {/* 新对话胶囊按钮 */}
+                  <div className="px-3.5 pb-3">
+                    <M3ChatRippleChip
+                      onClick={handleNewChat}
+                      innerClassName="inline-flex items-center justify-center gap-2"
+                      className="w-full min-h-[48px] flex items-center justify-center px-4 rounded-full bg-primaryContainer text-onPrimaryContainer text-[14px] font-semibold"
+                    >
+                      <SquarePen className="w-4 h-4" />
+                      <span>发起新对话</span>
+                    </M3ChatRippleChip>
+                  </div>
+
+                  {/* 零白线 M3SegmentedList 会话分组 */}
+                  <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-4 space-y-4">
+                    {groupedDrawerSessions.length === 0 ? (
+                      <div className="py-12 px-4 text-center space-y-2.5">
+                        <MessageSquare className="w-8 h-8 text-onSurfaceVariant mx-auto opacity-50" />
+                        <div className="text-[13px] font-medium text-onSurfaceVariant">
+                          {drawerSearch.trim() ? '未找到匹配的对话记录' : '暂无历史对话'}
+                        </div>
+                      </div>
+                    ) : (
+                      groupedDrawerSessions.map((grp) => (
+                        <M3SegmentedList key={grp.label} title={grp.label}>
+                          {grp.items.map((s) => {
+                            const isCur = s.id === activeSessionId;
+                            return (
+                              <M3SegmentedListItem
+                                key={s.id}
+                                active={isCur}
+                                leadingIcon={MessageSquare}
+                                title={
+                                  <span className="text-[14px] truncate block">
+                                    {s.title || '历史对话'}
+                                  </span>
+                                }
+                                subtitle={
+                                  <span className="text-[11px] tabular-nums">
+                                    {formatRelativeTime(s.updatedAt)}
+                                  </span>
+                                }
+                                onClick={() => {
+                                  setActiveSessionId(s.id);
+                                  setDrawerOpen(false);
+                                  setErrorMsg('');
+                                  onToggleMobileNav?.(false);
+                                }}
+                                trailing={
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void onDeleteSession(s.id);
+                                      if (activeSessionId === s.id) {
+                                        setActiveSessionId(null);
+                                      }
+                                    }}
+                                    aria-label="删除对话"
+                                    title="删除对话"
+                                    className="w-11 h-11 rounded-full flex items-center justify-center text-onSurfaceVariant hover:text-error shrink-0"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                }
+                                className="min-h-[56px] py-2 pr-2"
+                              />
+                            );
+                          })}
+                        </M3SegmentedList>
+                      ))
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* 抽屉顶部搜索 + 关闭 */}
+                  <div className="px-3.5 pt-3 pb-2.5 flex items-center gap-2">
+                    <div className="flex-1 min-w-0 relative">
+                      <Search className="w-4 h-4 text-onSurfaceVariant absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        value={drawerSearch}
+                        onChange={(e) => setDrawerSearch(e.target.value)}
+                        placeholder="搜索历史对话..."
+                        className="w-full rounded-full bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/40 pl-9 pr-8 py-2 text-xs text-onSurface placeholder:text-onSurfaceVariant/75 focus:outline-none focus:border-primary"
+                      />
+                      {drawerSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setDrawerSearch('')}
+                          className="p-1 rounded-full text-onSurfaceVariant hover:text-onSurface absolute right-1.5 top-1/2 -translate-y-1/2"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setDrawerSearch('')}
-                      className="p-1 rounded-full text-onSurfaceVariant hover:text-onSurface absolute right-1.5 top-1/2 -translate-y-1/2"
+                      onClick={() => setDrawerOpen(false)}
+                      className="w-9 h-9 rounded-full hover:bg-[rgb(var(--fl-card-bg))] text-onSurfaceVariant flex items-center justify-center shrink-0"
+                      title="关闭"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <X className="w-4 h-4" />
                     </button>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setDrawerOpen(false)}
-                  className="w-9 h-9 rounded-full hover:bg-[rgb(var(--fl-card-bg))] text-onSurfaceVariant flex items-center justify-center shrink-0"
-                  title="关闭"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Gemini 标志性醒目新对话胶囊按钮 */}
-              <div className="px-3.5 pb-3">
-                <button
-                  type="button"
-                  onClick={handleNewChat}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-full bg-primaryContainer text-onPrimaryContainer text-sm font-semibold hover:brightness-95 active:scale-[0.99] transition fl-pressable"
-                >
-                  <SquarePen className="w-4 h-4" />
-                  <span>发起新对话</span>
-                </button>
-              </div>
-
-              {/* 按时间分段的历史对话流 */}
-              <div className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-4 space-y-3">
-                {groupedDrawerSessions.length === 0 ? (
-                  <div className="py-12 px-4 text-center space-y-2">
-                    <MessageSquare className="w-8 h-8 text-onSurfaceVariant/45 mx-auto" />
-                    <div className="text-xs font-medium text-onSurfaceVariant">
-                      {drawerSearch.trim() ? '未找到匹配的对话记录' : '暂无历史对话'}
-                    </div>
                   </div>
-                ) : (
-                  groupedDrawerSessions.map((grp) => (
-                    <div key={grp.label} className="space-y-0.5">
-                      <div className="px-3 pt-1 pb-1 text-[11px] font-bold text-onSurfaceVariant">
-                        {grp.label}
+
+                  {/* Gemini 标志性醒目新对话胶囊按钮 */}
+                  <div className="px-3.5 pb-3">
+                    <button
+                      type="button"
+                      onClick={handleNewChat}
+                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-full bg-primaryContainer text-onPrimaryContainer text-sm font-semibold hover:brightness-95 active:scale-[0.99] transition fl-pressable"
+                    >
+                      <SquarePen className="w-4 h-4" />
+                      <span>发起新对话</span>
+                    </button>
+                  </div>
+
+                  {/* 按时间分段的历史对话流 */}
+                  <div className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-4 space-y-3">
+                    {groupedDrawerSessions.length === 0 ? (
+                      <div className="py-12 px-4 text-center space-y-2">
+                        <MessageSquare className="w-8 h-8 text-onSurfaceVariant/45 mx-auto" />
+                        <div className="text-xs font-medium text-onSurfaceVariant">
+                          {drawerSearch.trim() ? '未找到匹配的对话记录' : '暂无历史对话'}
+                        </div>
                       </div>
-                      {grp.items.map((s) => {
-                        const isCur = s.id === activeSessionId;
-                        return (
-                          <div
-                            key={s.id}
-                            onClick={() => {
-                              setActiveSessionId(s.id);
-                              setDrawerOpen(false);
-                              setErrorMsg('');
-                              onToggleMobileNav?.(false);
-                            }}
-                            className={`group flex items-center justify-between gap-2 px-3 py-2.5 rounded-full cursor-pointer transition-colors ${
-                              isCur
-                                ? 'bg-primaryContainer/75 text-onPrimaryContainer font-semibold'
-                                : 'hover:bg-[rgb(var(--fl-card-bg))] text-onSurface'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                              <MessageSquare className="w-4 h-4 shrink-0 opacity-75" />
-                              <span className="text-[13.5px] truncate">{s.title || '历史对话'}</span>
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <span className="text-[10.5px] opacity-65 tabular-nums">
-                                {formatRelativeTime(s.updatedAt)}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void onDeleteSession(s.id);
-                                  if (activeSessionId === s.id) {
-                                    setActiveSessionId(null);
-                                  }
-                                }}
-                                className="p-1 rounded-full opacity-70 hover:opacity-100 hover:text-error hover:bg-errorContainer/40"
-                                title="删除对话"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
+                    ) : (
+                      groupedDrawerSessions.map((grp) => (
+                        <div key={grp.label} className="space-y-0.5">
+                          <div className="px-3 pt-1 pb-1 text-[11px] font-bold text-onSurfaceVariant">
+                            {grp.label}
                           </div>
-                        );
-                      })}
-                    </div>
-                  ))
-                )}
-              </div>
+                          {grp.items.map((s) => {
+                            const isCur = s.id === activeSessionId;
+                            return (
+                              <div
+                                key={s.id}
+                                onClick={() => {
+                                  setActiveSessionId(s.id);
+                                  setDrawerOpen(false);
+                                  setErrorMsg('');
+                                  onToggleMobileNav?.(false);
+                                }}
+                                className={`group flex items-center justify-between gap-2 px-3 py-2.5 rounded-full cursor-pointer transition-colors ${
+                                  isCur
+                                    ? 'bg-primaryContainer/75 text-onPrimaryContainer font-semibold'
+                                    : 'hover:bg-[rgb(var(--fl-card-bg))] text-onSurface'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                  <MessageSquare className="w-4 h-4 shrink-0 opacity-75" />
+                                  <span className="text-[13.5px] truncate">{s.title || '历史对话'}</span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <span className="text-[10.5px] opacity-65 tabular-nums">
+                                    {formatRelativeTime(s.updatedAt)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void onDeleteSession(s.id);
+                                      if (activeSessionId === s.id) {
+                                        setActiveSessionId(null);
+                                      }
+                                    }}
+                                    className="p-1 rounded-full opacity-70 hover:opacity-100 hover:text-error hover:bg-errorContainer/40"
+                                    title="删除对话"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
             </aside>
           </div>,
           document.body,
@@ -599,7 +764,48 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
   return (
     <div className="h-full w-full flex flex-col max-w-4xl mx-auto">
       {/* Gemini App 风格极简顶栏：左汉堡抽屉 / 中当前标题 / 右新建对话 */}
-      <div className="shrink-0 flex items-center justify-between gap-2 py-2 px-0.5">
+      <div className={`shrink-0 ${topBarHandlesSafeArea ? 'safe-pt' : ''} ${isMobilePortrait ? 'bg-surface' : ''}`}>
+      {isMobilePortrait ? (
+        <div className="flex items-center justify-between gap-2 min-h-[60px] py-1.5">
+          <M3ChatIconButton
+            onClick={() => setDrawerOpen(true)}
+            aria-label="打开历史对话抽屉"
+            title="打开历史对话抽屉"
+            className="m3-icon-btn text-onSurface shrink-0"
+          >
+            <Menu className="w-6 h-6" />
+          </M3ChatIconButton>
+
+          <div className="min-w-0 flex-1 flex items-center justify-center">
+            {activeSession ? (
+              <span className="text-[16px] font-bold text-onSurface truncate max-w-[60vw]">
+                {activeSession.title}
+              </span>
+            ) : (
+              <div className="inline-flex items-center gap-2 min-w-0">
+                <img
+                  src={appIconUrl}
+                  alt="沪数研习"
+                  className="w-6 h-6 rounded-[7px] object-cover shrink-0"
+                />
+                <span className="text-[16px] font-bold text-onSurface truncate">
+                  沪数研习 · 对话
+                </span>
+              </div>
+            )}
+          </div>
+
+          <M3ChatIconButton
+            onClick={handleNewChat}
+            aria-label="新建对话"
+            title="新建对话"
+            className="m3-icon-btn text-onSurface shrink-0"
+          >
+            <SquarePen className="w-5 h-5" />
+          </M3ChatIconButton>
+        </div>
+      ) : (
+      <div className="flex items-center justify-between gap-2 py-2 px-0.5">
         <button
           type="button"
           onClick={() => setDrawerOpen(true)}
@@ -635,6 +841,8 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
           <SquarePen className="w-5 h-5" />
         </button>
       </div>
+      )}
+      </div>
 
       {chatToast && (
         <div className="shrink-0 flex justify-center pb-1">
@@ -647,44 +855,165 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
       {/* 对话消息流 / Gemini 居中新对话欢迎态 */}
       <div className="flex-1 min-h-0 overflow-y-auto py-2 px-1 space-y-4">
         {!activeSession && !sending ? (
-          <div
-            key={welcomePulseKey}
-            className="min-h-full flex flex-col items-center justify-center py-6 px-2 text-center space-y-5 animate-fade-in"
-          >
-            <div className="space-y-2.5">
-              <img
-                src={appIconUrl}
-                alt="沪数研习"
-                className="w-12 h-12 rounded-2xl bg-white p-1.5 mx-auto object-contain shadow-sm border border-outlineVariant/30"
-              />
-              <div className="text-lg sm:text-xl font-extrabold text-onSurface tracking-tight">
-                有什么数学问题想一起探讨？
-              </div>
-              <p className="text-xs text-onSurfaceVariant max-w-sm mx-auto leading-relaxed">
-                支持随时切换模型与思考深度；从错题详情点击「添加到对话」即可带原题、图片与解析直接追问。
-              </p>
-            </div>
-
-            <div className="w-full max-w-md flex flex-col gap-2">
-              {WELCOME_SUGGESTIONS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  onClick={() => {
-                    setInputText(prompt);
-                    onToggleMobileNav?.(false);
-                    window.setTimeout(() => inputRef.current?.focus(), 60);
-                  }}
-                  className="text-left px-4 py-2.5 rounded-2xl bg-[rgb(var(--fl-card-bg))] hover:bg-[rgb(var(--fl-block-bg))] border border-outlineVariant/45 text-xs text-onSurface leading-relaxed transition fl-pressable"
+          isMobilePortrait ? (
+            <div
+              key={welcomePulseKey}
+              className="min-h-full flex flex-col items-center justify-center py-6 px-2 text-center space-y-5 animate-fade-in"
+            >
+              <div className="space-y-3 flex flex-col items-center">
+                <ExpressiveScallopBadge
+                  variant="scallop12"
+                  size={72}
+                  fillClassName="text-primaryContainer"
                 >
-                  {prompt}
-                </button>
-              ))}
+                  <img
+                    src={appIconUrl}
+                    alt="沪数研习"
+                    className="w-11 h-11 rounded-[12px] object-cover"
+                  />
+                </ExpressiveScallopBadge>
+                <div className="text-[20px] font-extrabold text-onSurface tracking-tight">
+                  有什么数学问题想一起探讨？
+                </div>
+                <p className="text-[13px] text-onSurfaceVariant max-w-sm mx-auto leading-relaxed">
+                  支持随时切换模型与思考深度；从错题详情点击「对话」即可带原题、图片与解析直接追问。
+                </p>
+              </div>
+
+              <div className="w-full max-w-md flex flex-col gap-2.5">
+                {WELCOME_SUGGESTIONS.map((prompt) => (
+                  <M3ChatRippleChip
+                    key={prompt}
+                    onClick={() => {
+                      setInputText(prompt);
+                      onToggleMobileNav?.(false);
+                      window.setTimeout(() => inputRef.current?.focus(), 60);
+                    }}
+                    className="w-full min-h-[48px] px-4 py-3 rounded-[20px] bg-surfaceContainerLow text-[13px] text-onSurface leading-relaxed"
+                  >
+                    {prompt}
+                  </M3ChatRippleChip>
+                ))}
+              </div>
             </div>
-          </div>
+          ) : (
+            <div
+              key={welcomePulseKey}
+              className="min-h-full flex flex-col items-center justify-center py-6 px-2 text-center space-y-5 animate-fade-in"
+            >
+              <div className="space-y-2.5">
+                <img
+                  src={appIconUrl}
+                  alt="沪数研习"
+                  className="w-12 h-12 rounded-2xl bg-white p-1.5 mx-auto object-contain shadow-sm border border-outlineVariant/30"
+                />
+                <div className="text-lg sm:text-xl font-extrabold text-onSurface tracking-tight">
+                  有什么数学问题想一起探讨？
+                </div>
+                <p className="text-xs text-onSurfaceVariant max-w-sm mx-auto leading-relaxed">
+                  支持随时切换模型与思考深度；从错题详情点击「添加到对话」即可带原题、图片与解析直接追问。
+                </p>
+              </div>
+
+              <div className="w-full max-w-md flex flex-col gap-2">
+                {WELCOME_SUGGESTIONS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => {
+                      setInputText(prompt);
+                      onToggleMobileNav?.(false);
+                      window.setTimeout(() => inputRef.current?.focus(), 60);
+                    }}
+                    className="text-left px-4 py-2.5 rounded-2xl bg-[rgb(var(--fl-card-bg))] hover:bg-[rgb(var(--fl-block-bg))] border border-outlineVariant/45 text-xs text-onSurface leading-relaxed transition fl-pressable"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )
         ) : (
           (activeSession?.messages ?? []).map((msg) => {
             const isUser = msg.role === 'user';
+            if (isMobilePortrait) {
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} space-y-1.5 animate-msg-in`}
+                >
+                  {isUser ? (
+                    <div className="max-w-[88%] rounded-[20px] bg-primaryContainer text-onPrimaryContainer px-4 py-3 space-y-2">
+                      {msg.mistakeContext && (
+                        <details className="rounded-[14px] bg-surfaceContainerLow text-onSurface p-3 text-[12px]">
+                          <summary className="cursor-pointer font-semibold text-primary flex items-center gap-1.5 min-h-[36px] select-none">
+                            <BookOpen className="w-4 h-4 shrink-0" />
+                            <span>
+                              已附带错题：{msg.mistakeContext.primaryKpId} {msg.mistakeContext.kpName}
+                            </span>
+                          </summary>
+                          <div className="mt-2 space-y-2">
+                            {msg.mistakeContext.images.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {msg.mistakeContext.images.map((u, idx) => (
+                                  <ZoomableImage
+                                    key={idx}
+                                    src={u}
+                                    alt={`关联错题图 ${idx + 1}`}
+                                    badgeText=""
+                                    className="w-16 h-16 object-cover rounded-[10px] bg-white"
+                                  />
+                                ))}
+                              </div>
+                            )}
+                            <div className="m3-selectable">
+                              <MathContent text={msg.mistakeContext.stemLatex} className="text-[12px]" />
+                            </div>
+                            <div className="text-[11px] text-onSurfaceVariant">
+                              （已同步附带规范解析与参考答案）
+                            </div>
+                          </div>
+                        </details>
+                      )}
+
+                      {msg.images && msg.images.length > 0 && (
+                        <div className="flex flex-wrap gap-2">
+                          {msg.images.map((im, idx) => (
+                            <ZoomableImage
+                              key={idx}
+                              src={im.dataUrl}
+                              alt={`提问附图 ${idx + 1}`}
+                              badgeText=""
+                              className="max-h-36 rounded-[12px] bg-white"
+                            />
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="m3-selectable">
+                        <MathContent text={msg.text} className="text-[14px]" />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="w-full max-w-[96%] rounded-[20px] bg-surfaceContainerLow text-onSurface px-4 py-3.5 space-y-2">
+                      {msg.modelLabel && (
+                        <div className="text-[11px] font-medium text-onSurfaceVariant flex items-center gap-1.5">
+                          <img
+                            src={appIconUrl}
+                            alt=""
+                            className="w-4 h-4 rounded-[5px] object-cover"
+                          />
+                          <span>{msg.modelLabel}</span>
+                        </div>
+                      )}
+                      <div className="m3-selectable">
+                        <MathContent text={msg.text} className="text-[14px]" />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            }
             return (
               <div
                 key={msg.id}
@@ -759,20 +1088,39 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
         )}
 
         {sending && (
-          <div className="w-full max-w-[96%] rounded-[22px] bg-[rgb(var(--fl-card-bg))] border border-primary/40 px-4 py-3.5 space-y-2 animate-msg-in">
-            <div className="text-[11px] font-semibold text-primary flex items-center gap-2">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          <div
+            className={
+              isMobilePortrait
+                ? 'w-full max-w-[96%] rounded-[20px] bg-surfaceContainerLow px-4 py-3.5 space-y-2 animate-msg-in'
+                : 'w-full max-w-[96%] rounded-[22px] bg-[rgb(var(--fl-card-bg))] border border-primary/40 px-4 py-3.5 space-y-2 animate-msg-in'
+            }
+          >
+            <div className="text-[12px] font-semibold text-primary flex items-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
               <span>
                 {toolStatus ||
                   `${selSummary.modelLabel} (${selSummary.effortLabel}) 正在思考与推导...`}
               </span>
             </div>
-            {streamingText && <MathContent text={streamingText} className="text-sm" />}
+            {streamingText && (
+              <div className={isMobilePortrait ? 'm3-selectable' : ''}>
+                <MathContent
+                  text={streamingText}
+                  className={isMobilePortrait ? 'text-[14px]' : 'text-sm'}
+                />
+              </div>
+            )}
           </div>
         )}
 
         {errorMsg && (
-          <div className="rounded-2xl bg-errorContainer text-onErrorContainer px-3.5 py-2.5 text-xs border border-error/50">
+          <div
+            className={
+              isMobilePortrait
+                ? 'rounded-[16px] bg-errorContainer text-onErrorContainer px-4 py-3 text-[13px]'
+                : 'rounded-2xl bg-errorContainer text-onErrorContainer px-3.5 py-2.5 text-xs border border-error/50'
+            }
+          >
             {errorMsg}
           </div>
         )}
@@ -785,26 +1133,26 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
         {isMobilePortrait && (
           <div
             aria-hidden={!hideComposerOnMobile}
-            className={`grid transition-[grid-template-rows,opacity,transform] duration-260 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            className={`grid transition-[grid-template-rows,opacity,transform] duration-260 ease-m3 ${
               hideComposerOnMobile
                 ? 'grid-rows-[1fr] opacity-100 translate-y-0'
                 : 'grid-rows-[0fr] opacity-0 translate-y-2 pointer-events-none'
             }`}
           >
             <div className="overflow-hidden">
-              <div className="pt-2 pb-1 flex justify-center">
-                <button
-                  type="button"
+              <div className="pt-2 pb-1.5 flex justify-center">
+                <M3ChatRippleChip
                   onClick={() => {
                     onToggleMobileNav?.(false);
                     window.setTimeout(() => inputRef.current?.focus(), 140);
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-onPrimary text-xs font-bold shadow-lg hover:brightness-95 transition-[transform,filter] duration-150 fl-pressable"
+                  innerClassName="inline-flex items-center gap-2"
+                  className="inline-flex items-center min-h-[48px] px-5 rounded-full bg-primary text-onPrimary text-[14px] font-semibold"
                 >
-                  <MessageSquare className="w-3.5 h-3.5" />
+                  <MessageSquare className="w-4 h-4" />
                   <span>展开对话框</span>
-                  <ChevronUp className="w-3.5 h-3.5" />
-                </button>
+                  <ChevronUp className="w-4 h-4" />
+                </M3ChatRippleChip>
               </div>
             </div>
           </div>
@@ -820,6 +1168,129 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
         >
           <div className="overflow-hidden">
             <div className="pt-2 pb-2.5">
+              {isMobilePortrait ? (
+                <div className="rounded-[24px] bg-surfaceContainerHigh p-3 space-y-2">
+                  {draftMistakeCtx && (
+                    <div className="rounded-[16px] bg-secondaryContainer text-onSecondaryContainer px-3.5 py-2 flex items-center justify-between gap-2 text-[12px] animate-fade-in">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-bold truncate">
+                          待发送错题：{draftMistakeCtx.primaryKpId} {draftMistakeCtx.kpName}
+                        </div>
+                        <div className="text-[11px] opacity-80 truncate">
+                          发送时自动携带题干、{draftMistakeCtx.images.length} 张原图及解析
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setDraftMistakeCtx(null)}
+                        aria-label="移除错题附带"
+                        className="w-10 h-10 rounded-full flex items-center justify-center shrink-0"
+                        title="移除错题附带"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+
+                  {draftImages.length > 0 && (
+                    <div className="flex flex-wrap gap-2 animate-fade-in">
+                      {draftImages.map((img) => (
+                        <div
+                          key={img.id}
+                          className="relative w-14 h-14 rounded-[12px] overflow-hidden bg-white"
+                        >
+                          <img src={img.dataUrl} alt="附图" className="w-full h-full object-cover" />
+                          <button
+                            type="button"
+                            aria-label="移除附图"
+                            onClick={() =>
+                              setDraftImages((prev) => prev.filter((item) => item.id !== img.id))
+                            }
+                            className="absolute right-0.5 top-0.5 w-6 h-6 rounded-full bg-black/70 text-white flex items-center justify-center"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <textarea
+                    ref={inputRef}
+                    rows={2}
+                    value={inputText}
+                    onChange={(e) => setInputText(e.target.value)}
+                    placeholder="输入数学问题，或上传图片与错题继续追问..."
+                    className="m3-selectable w-full resize-none bg-transparent text-[15px] text-onSurface placeholder:text-onSurfaceVariant focus:outline-none px-1.5 leading-relaxed"
+                  />
+
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-0.5 min-w-0 flex-1">
+                      <M3ChatIconButton
+                        onClick={() => onToggleMobileNav?.(true)}
+                        title="隐藏对话框并显示主菜单"
+                        aria-label="隐藏对话框并显示主菜单"
+                        className="w-12 h-12 rounded-full bg-surfaceContainer text-onSurfaceVariant flex items-center justify-center shrink-0"
+                      >
+                        <LayoutGrid className="w-5 h-5" />
+                      </M3ChatIconButton>
+
+                      <label
+                        aria-label="添加图片"
+                        className="w-12 h-12 rounded-full text-onSurfaceVariant flex items-center justify-center cursor-pointer m3-state shrink-0"
+                        title="添加图片"
+                      >
+                        <Plus className="w-5 h-5" />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          className="hidden"
+                          onChange={handlePickImages}
+                        />
+                      </label>
+
+                      <M3ChatRippleChip
+                        onClick={() => setPickerOpen(true)}
+                        innerClassName="inline-flex items-center gap-1.5 min-w-0"
+                        className="min-h-[48px] inline-flex items-center px-3 rounded-full bg-surfaceContainer text-[12px] font-medium text-onSurface min-w-0 max-w-full"
+                      >
+                        <img
+                          src={appIconUrl}
+                          alt=""
+                          className="w-4 h-4 rounded-[5px] object-cover shrink-0"
+                        />
+                        <span className="truncate font-semibold">{selSummary.modelLabel}</span>
+                        <span className="text-onSurfaceVariant shrink-0">
+                          {selSummary.effortLabel}
+                        </span>
+                        <ChevronDown className="w-3.5 h-3.5 text-onSurfaceVariant shrink-0" />
+                      </M3ChatRippleChip>
+                    </div>
+
+                    {sending ? (
+                      <M3ChatIconButton
+                        onClick={handleStopGenerating}
+                        aria-label="停止生成"
+                        title="停止生成"
+                        className="w-12 h-12 rounded-full bg-error text-onError flex items-center justify-center shrink-0"
+                      >
+                        <Square className="w-4 h-4 fill-current" />
+                      </M3ChatIconButton>
+                    ) : (
+                      <M3ChatIconButton
+                        disabled={!inputText.trim() && draftImages.length === 0 && !draftMistakeCtx}
+                        onClick={() => void handleSend()}
+                        aria-label="发送"
+                        title="发送"
+                        className="w-12 h-12 rounded-full bg-primary text-onPrimary disabled:bg-surfaceContainer disabled:text-onSurfaceVariant flex items-center justify-center shrink-0 transition-colors"
+                      >
+                        <ArrowRight className="w-5 h-5" />
+                      </M3ChatIconButton>
+                    )}
+                  </div>
+                </div>
+              ) : (
               <div className="rounded-[26px] bg-[rgb(var(--fl-card-bg))] border border-outlineVariant/60 p-3 space-y-2 shadow-sm">
                 {draftMistakeCtx && (
                   <div className="rounded-2xl bg-primaryContainer/45 border border-primary/40 px-3 py-2 flex items-center justify-between gap-2 text-xs animate-fade-in">
@@ -950,6 +1421,7 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
                   )}
                 </div>
               </div>
+              )}
             </div>
           </div>
         </div>

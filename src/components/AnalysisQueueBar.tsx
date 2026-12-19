@@ -27,10 +27,13 @@ import {
 } from '../services/analysisQueue';
 import { MistakeProviderId } from '../services/llmService';
 import { registerBackHandler } from '../utils/backNavigation';
+import { M3RippleLayer, useM3Ripple } from './M3Ripple';
+import { M3ModalBottomSheet } from './PrismUI';
 
 export interface AnalysisQueueBarProps {
   jobs: AnalysisQueueJob[];
   fallbackTask?: GlobalTaskState | null;
+  isMobileApp?: boolean;
   onCancelJob: (jobId: string) => void;
   onMoveJob: (jobId: string, action: 'up' | 'down' | 'top') => void;
   onReorderQueued: (fromQueuedIdx: number, toQueuedIdx: number) => void;
@@ -82,6 +85,7 @@ function getJobStemSubtitle(job: AnalysisQueueJob): string {
 export function AnalysisQueueBar({
   jobs,
   fallbackTask,
+  isMobileApp = false,
   onCancelJob,
   onMoveJob,
   onReorderQueued,
@@ -100,8 +104,14 @@ export function AnalysisQueueBar({
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerVisible, setDrawerVisible] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const summaryRipple = useM3Ripple();
+  const clearBtnRipple = useM3Ripple();
+  const startWaitingRipple = useM3Ripple();
+  const viewLatestRipple = useM3Ripple();
+  const headerClearRipple = useM3Ripple();
 
   useEffect(() => {
+    if (isMobileApp) return;
     if (drawerOpen) {
       setDrawerMounted(true);
       let raf2 = 0;
@@ -116,7 +126,7 @@ export function AnalysisQueueBar({
     setDrawerVisible(false);
     const t = window.setTimeout(() => setDrawerMounted(false), 260);
     return () => window.clearTimeout(t);
-  }, [drawerOpen]);
+  }, [isMobileApp, drawerOpen]);
   const [draggingKind, setDraggingKind] = useState<'waiting' | 'queued' | null>(null);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -258,9 +268,17 @@ export function AnalysisQueueBar({
     let subline = '';
 
     if (summary.activeCount > 0) {
-      containerCls =
-        'bg-sky-50/95 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800/80 text-sky-950 dark:text-sky-100';
-      iconEl = <Loader2 size={17} className="text-sky-600 dark:text-sky-400 animate-spin shrink-0" />;
+      containerCls = isMobileApp
+        ? 'bg-primaryContainer text-onPrimaryContainer'
+        : 'bg-sky-50/95 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800/80 text-sky-950 dark:text-sky-100';
+      iconEl = (
+        <Loader2
+          size={18}
+          className={`animate-spin shrink-0 ${
+            isMobileApp ? 'text-onPrimaryContainer' : 'text-sky-600 dark:text-sky-400'
+          }`}
+        />
+      );
       const parts = [
         summary.runningCount > 0 ? `进行中 ${summary.runningCount}` : null,
         summary.queuedCount > 0 ? `排队 ${summary.queuedCount}` : null,
@@ -273,9 +291,17 @@ export function AnalysisQueueBar({
         subline = `${leadActiveJob.modelLabel}${eff} · ${getJobDurationLabel(leadActiveJob, now)} · ${getJobStemSubtitle(leadActiveJob)}`;
       }
     } else if (summary.waitingCount > 0) {
-      containerCls =
-        'bg-indigo-50/95 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800/80 text-indigo-950 dark:text-indigo-100';
-      iconEl = <PauseCircle size={17} className="text-indigo-600 dark:text-indigo-400 shrink-0" />;
+      containerCls = isMobileApp
+        ? 'bg-secondaryContainer text-onSecondaryContainer'
+        : 'bg-indigo-50/95 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800/80 text-indigo-950 dark:text-indigo-100';
+      iconEl = (
+        <PauseCircle
+          size={18}
+          className={`shrink-0 ${
+            isMobileApp ? 'text-onSecondaryContainer' : 'text-indigo-600 dark:text-indigo-400'
+          }`}
+        />
+      );
       headline = `待发送队列 · ${summary.waitingCount} 题已暂存`;
       const firstWaiting = waitingJobs[0];
       if (firstWaiting) {
@@ -285,22 +311,138 @@ export function AnalysisQueueBar({
           : `${firstWaiting.modelLabel}${eff} · ${getJobDurationLabel(firstWaiting, now)} · ${getJobStemSubtitle(firstWaiting)}`;
       }
     } else if (summary.failedCount > 0) {
-      containerCls =
-        'bg-amber-50/95 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800/80 text-amber-950 dark:text-amber-100';
-      iconEl = <AlertTriangle size={17} className="text-amber-600 dark:text-amber-400 shrink-0" />;
+      containerCls = isMobileApp
+        ? 'bg-errorContainer text-onErrorContainer'
+        : 'bg-amber-50/95 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800/80 text-amber-950 dark:text-amber-100';
+      iconEl = (
+        <AlertTriangle
+          size={18}
+          className={`shrink-0 ${
+            isMobileApp ? 'text-onErrorContainer' : 'text-amber-600 dark:text-amber-400'
+          }`}
+        />
+      );
       headline = `${queueTitlePrefix} · ${summary.completedCount} 完成 · ${summary.failedCount} 失败`;
       const firstFailed = finishedJobs.find((j) => j.status === 'failed');
       subline = firstFailed
         ? `${firstFailed.modelLabel} · ${firstFailed.errorMsg || getJobStemSubtitle(firstFailed)}`
         : '点击查看失败详情并一键重试';
     } else {
-      containerCls =
-        'bg-emerald-50/95 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/80 text-emerald-950 dark:text-emerald-100';
-      iconEl = <CheckCircle2 size={17} className="text-emerald-600 dark:text-emerald-400 shrink-0" />;
+      containerCls = isMobileApp
+        ? 'bg-surfaceContainerHigh text-onSurface'
+        : 'bg-emerald-50/95 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/80 text-emerald-950 dark:text-emerald-100';
+      iconEl = isMobileApp ? (
+        <span className="w-8 h-8 rounded-full fl-badge-sage inline-flex items-center justify-center shrink-0">
+          <CheckCircle2 size={18} />
+        </span>
+      ) : (
+        <CheckCircle2 size={17} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+      );
       headline = `${queueTitlePrefix} · ${summary.completedCount} 题已完成${summary.cancelledCount > 0 ? ` · ${summary.cancelledCount} 已取消` : ''}`;
       subline = latestCompletedJob
         ? `${latestCompletedJob.modelLabel} · ${getJobDurationLabel(latestCompletedJob, now)} · ${getJobStemSubtitle(latestCompletedJob)}`
         : '所有排队任务已结束';
+    }
+
+    if (isMobileApp) {
+      return (
+        <div
+          role="button"
+          tabIndex={0}
+          onPointerDown={summaryRipple.onPointerDown}
+          onClick={() => setDrawerOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setDrawerOpen(true);
+            }
+          }}
+          className={`mt-1 w-full min-h-[56px] rounded-[20px] px-3.5 py-2.5 flex items-center justify-between gap-2.5 cursor-pointer m3-state transition-colors duration-200 ease-m3 ${containerCls}`}
+        >
+          <M3RippleLayer ripples={summaryRipple.ripples} />
+          <div className="relative z-10 flex items-center gap-2.5 min-w-0 flex-1">
+            {iconEl}
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] font-semibold truncate leading-snug">{headline}</div>
+              {subline && (
+                <div className="text-[11px] opacity-80 truncate mt-0.5 leading-snug">{subline}</div>
+              )}
+            </div>
+          </div>
+          <div className="relative z-10 flex items-center gap-1.5 shrink-0">
+            {summary.waitingCount > 0 && summary.activeCount === 0 && (
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  startWaitingRipple.onPointerDown(e);
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStartWaitingJobs?.();
+                }}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 rounded-full bg-primary text-onPrimary text-[12px] font-semibold m3-state"
+              >
+                <M3RippleLayer ripples={startWaitingRipple.ripples} />
+                <span className="relative z-10 inline-flex items-center gap-1">
+                  <Send size={13} />
+                  发送
+                </span>
+              </button>
+            )}
+            {summary.activeCount === 0 && summary.waitingCount === 0 && latestCompletedJob && (
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  viewLatestRipple.onPointerDown(e);
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (
+                    latestCompletedJob.taskKind === 'variant' &&
+                    latestCompletedJob.variantMeta?.practiceSetId &&
+                    onOpenPracticeSet
+                  ) {
+                    onOpenPracticeSet(latestCompletedJob.variantMeta.practiceSetId);
+                  } else if (latestCompletedJob.resultMistakeId) {
+                    onOpenMistake(latestCompletedJob.resultMistakeId);
+                  }
+                }}
+                className="min-h-[40px] px-3.5 rounded-full fl-badge-sage text-[12px] font-semibold m3-state"
+              >
+                <M3RippleLayer ripples={viewLatestRipple.ripples} />
+                <span className="relative z-10">
+                  {latestCompletedJob.taskKind === 'variant' ? '看卷' : '查看'}
+                </span>
+              </button>
+            )}
+            <span className="min-h-[36px] inline-flex items-center gap-1 px-2.5 rounded-full bg-black/10 text-[12px] font-semibold tabular-nums">
+              {summary.total}
+              <ChevronDown size={14} />
+            </span>
+            {summary.activeCount === 0 && summary.waitingCount === 0 && (
+              <button
+                type="button"
+                title="清空已结束队列"
+                aria-label="清空已结束队列"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  clearBtnRipple.onPointerDown(e);
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClearFinished();
+                }}
+                className="w-11 h-11 -mr-1.5 rounded-full inline-flex items-center justify-center m3-state opacity-80"
+              >
+                <M3RippleLayer ripples={clearBtnRipple.ripples} />
+                <X size={16} className="relative z-10" />
+              </button>
+            )}
+          </div>
+        </div>
+      );
     }
 
     return (
@@ -383,17 +525,79 @@ export function AnalysisQueueBar({
 
   const renderFallbackTaskBanner = () => {
     if (!fallbackTask || fallbackTask.status === 'idle') return null;
+
+    const elapsedSec =
+      fallbackTask.status === 'running' && fallbackTask.startedAt
+        ? Math.max(0, Math.floor((now - fallbackTask.startedAt) / 1000))
+        : null;
+
+    if (isMobileApp) {
+      const m3ToneCls =
+        fallbackTask.status === 'running'
+          ? 'bg-primaryContainer text-onPrimaryContainer'
+          : fallbackTask.status === 'success'
+            ? 'bg-surfaceContainerHigh text-onSurface'
+            : 'bg-errorContainer text-onErrorContainer';
+
+      return (
+        <div
+          className={`mt-1.5 rounded-[20px] px-4 py-3 flex items-center justify-between gap-2.5 ${m3ToneCls}`}
+        >
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            {fallbackTask.status === 'running' && (
+              <Loader2 size={17} className="animate-spin mt-0.5 shrink-0" />
+            )}
+            {fallbackTask.status === 'success' && (
+              <span className="w-7 h-7 rounded-full fl-badge-sage inline-flex items-center justify-center shrink-0">
+                <CheckCircle2 size={16} />
+              </span>
+            )}
+            {fallbackTask.status === 'error' && (
+              <AlertTriangle size={17} className="mt-0.5 shrink-0" />
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[13px] font-semibold">{fallbackTask.title}</span>
+                {elapsedSec !== null && (
+                  <span className="text-[11px] font-mono opacity-80 tabular-nums">
+                    已耗时 {elapsedSec}s
+                  </span>
+                )}
+              </div>
+              <div className="text-[12px] opacity-85 mt-0.5 break-words">{fallbackTask.detail}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {fallbackTask.status === 'success' && fallbackTask.actionTab && onNavigateTab && (
+              <button
+                type="button"
+                onClick={() => onNavigateTab(fallbackTask.actionTab!)}
+                className="min-h-[40px] px-3.5 rounded-full fl-badge-sage text-[12px] font-semibold m3-state"
+              >
+                去查看
+              </button>
+            )}
+            {fallbackTask.status !== 'running' && (
+              <button
+                type="button"
+                aria-label="关闭提示"
+                onClick={onDismissFallbackTask}
+                className="w-11 h-11 -mr-2 rounded-full inline-flex items-center justify-center m3-state"
+              >
+                <X size={16} />
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     const toneCls =
       fallbackTask.status === 'running'
         ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-100'
         : fallbackTask.status === 'success'
         ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100'
         : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-100';
-
-    const elapsedSec =
-      fallbackTask.status === 'running' && fallbackTask.startedAt
-        ? Math.max(0, Math.floor((now - fallbackTask.startedAt) / 1000))
-        : null;
 
     return (
       <div className={`mt-2 rounded-2xl border px-3.5 py-2.5 flex items-start justify-between gap-3 ${toneCls}`}>
@@ -484,6 +688,234 @@ export function AnalysisQueueBar({
       job.effortLabel ? `${job.effortLabel}` : null,
       getJobDurationLabel(job, now),
     ].filter(Boolean);
+
+    if (isMobileApp) {
+      const m3StatusBadge =
+        job.status === 'running'
+          ? { text: isVariant ? '改编中' : '解析中', cls: 'fl-badge-sky' }
+          : job.status === 'waiting'
+            ? {
+                text: `待发送 #${(waitingIdx ?? 0) + 1}`,
+                cls: 'bg-secondaryContainer text-onSecondaryContainer',
+              }
+            : job.status === 'queued'
+              ? { text: `排队 #${(queuedIdx ?? 0) + 1}`, cls: 'fl-badge-amber' }
+              : job.status === 'completed'
+                ? { text: '已完成', cls: 'fl-badge-sage' }
+                : job.status === 'cancelled'
+                  ? { text: '已取消', cls: 'bg-surfaceContainerHighest text-onSurfaceVariant' }
+                  : { text: isVariant ? '改编失败' : '解析失败', cls: 'fl-badge-rose' };
+
+      return (
+        <div
+          key={job.id}
+          data-waiting-index={isWaiting ? waitingIdx : undefined}
+          data-queued-index={isQueued ? queuedIdx : undefined}
+          className={`rounded-[20px] p-3.5 transition-[transform,opacity,background-color] duration-200 ease-m3 ${
+            isDraggingThis
+              ? 'opacity-65 scale-[0.99] bg-primaryContainer/60'
+              : isHoverTarget
+                ? 'bg-secondaryContainer'
+                : 'bg-surfaceContainer'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-1.5 min-w-0 flex-1">
+              {isReorderable && (
+                <button
+                  type="button"
+                  title={isWaiting ? '按住拖拽调整待发送顺序' : '按住拖拽调整排队顺序'}
+                  aria-label={isWaiting ? '拖拽调整待发送顺序' : '拖拽调整排队顺序'}
+                  onPointerDown={(e) => startDrag(isWaiting ? 'waiting' : 'queued', activeIndex!, e)}
+                  className="-ml-1 mt-0.5 w-10 h-10 rounded-[12px] inline-flex items-center justify-center text-onSurfaceVariant bg-surfaceContainerHigh cursor-grab active:cursor-grabbing touch-none shrink-0"
+                >
+                  <GripVertical size={18} />
+                </button>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-semibold text-onSurface leading-snug">
+                  {headlineParts.join(' · ')}
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold leading-tight ${m3StatusBadge.cls}`}
+                  >
+                    {m3StatusBadge.text}
+                  </span>
+                  {isVariant && (
+                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold leading-tight fl-badge-violet">
+                      组卷变式{job.variantMeta?.itemOrder ? ` · 第 ${job.variantMeta.itemOrder} 题` : ''}
+                    </span>
+                  )}
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium leading-tight bg-surfaceContainerHigh text-onSurfaceVariant">
+                    {PROVIDER_BADGE[job.provider]}
+                  </span>
+                  {job.provider === 'antigravity' && (
+                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium leading-tight fl-badge-sky">
+                      消息队列 FIFO
+                    </span>
+                  )}
+                </div>
+                <div className="text-[12px] text-onSurfaceVariant mt-2 line-clamp-2 leading-relaxed">
+                  {getJobStemSubtitle(job)}
+                </div>
+                {isRunning && job.progressText && (
+                  <div className="flex items-center gap-1.5 text-[12px] text-primary mt-1.5">
+                    <Loader2 size={13} className="animate-spin shrink-0" />
+                    <span className="truncate">{job.progressText}</span>
+                  </div>
+                )}
+                {(job.status === 'failed' || job.status === 'waiting') && job.errorMsg && (
+                  <div className="text-[12px] text-onErrorContainer bg-errorContainer mt-2 break-words rounded-[12px] px-3 py-2">
+                    {job.errorMsg}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {job.images[0]?.dataUrl && (
+              <img
+                src={job.images[0].dataUrl}
+                alt="错题缩略图"
+                className="w-12 h-12 rounded-[12px] object-cover shrink-0"
+              />
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 flex-wrap mt-3 pt-1">
+            {isReorderable ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={activeIndex === 0}
+                  onClick={() =>
+                    isWaiting ? onMoveWaitingJob?.(job.id, 'top') : onMoveJob(job.id, 'top')
+                  }
+                  className="min-h-[38px] inline-flex items-center gap-1 px-3 rounded-full text-[12px] font-medium bg-surfaceContainerHigh text-onSurface disabled:opacity-35 m3-state"
+                >
+                  <ArrowUpToLine size={13} />
+                  置顶
+                </button>
+                <button
+                  type="button"
+                  disabled={activeIndex === 0}
+                  onClick={() =>
+                    isWaiting ? onMoveWaitingJob?.(job.id, 'up') : onMoveJob(job.id, 'up')
+                  }
+                  className="min-h-[38px] inline-flex items-center gap-1 px-3 rounded-full text-[12px] font-medium bg-surfaceContainerHigh text-onSurface disabled:opacity-35 m3-state"
+                >
+                  <ChevronUp size={14} />
+                  上移
+                </button>
+                <button
+                  type="button"
+                  disabled={activeIndex === totalInSection - 1}
+                  onClick={() =>
+                    isWaiting ? onMoveWaitingJob?.(job.id, 'down') : onMoveJob(job.id, 'down')
+                  }
+                  className="min-h-[38px] inline-flex items-center gap-1 px-3 rounded-full text-[12px] font-medium bg-surfaceContainerHigh text-onSurface disabled:opacity-35 m3-state"
+                >
+                  <ChevronDown size={14} />
+                  下移
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 text-[11px] text-onSurfaceVariant tabular-nums">
+                <Clock size={12} />
+                <span>{new Date(job.createdAt).toLocaleTimeString('zh-CN', { hour12: false })}</span>
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {isWaiting && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onStartWaitingJobs?.([job.id])}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 rounded-full text-[12px] font-semibold bg-primary text-onPrimary m3-state"
+                  >
+                    <Send size={13} />
+                    发送此题
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onCancelJob(job.id)}
+                    className="min-h-[40px] inline-flex items-center gap-1 px-3 rounded-full text-[12px] font-semibold bg-errorContainer text-onErrorContainer m3-state"
+                  >
+                    <Trash2 size={13} />
+                    移除
+                  </button>
+                </>
+              )}
+              {(isRunning || isQueued) && (
+                <button
+                  type="button"
+                  onClick={() => onCancelJob(job.id)}
+                  className="min-h-[40px] inline-flex items-center gap-1 px-3.5 rounded-full text-[12px] font-semibold bg-errorContainer text-onErrorContainer m3-state"
+                >
+                  <Ban size={13} />
+                  {isVariant ? '取消改编' : '取消解析'}
+                </button>
+              )}
+              {job.status === 'completed' &&
+                isVariant &&
+                job.variantMeta?.practiceSetId &&
+                onOpenPracticeSet && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDrawerOpen(false);
+                      onOpenPracticeSet(job.variantMeta!.practiceSetId);
+                    }}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 rounded-full text-[12px] font-semibold fl-badge-sage m3-state"
+                  >
+                    <ExternalLink size={13} />
+                    去查看试卷
+                  </button>
+                )}
+              {job.status === 'completed' && !isVariant && job.resultMistakeId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    onOpenMistake(job.resultMistakeId!);
+                  }}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 rounded-full text-[12px] font-semibold fl-badge-sage m3-state"
+                >
+                  <ExternalLink size={13} />
+                  去查看错题
+                </button>
+              )}
+              {(job.status === 'failed' || job.status === 'cancelled') && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onRetryJob(job)}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 rounded-full text-[12px] font-semibold bg-primary text-onPrimary m3-state"
+                  >
+                    <RotateCcw size={13} />
+                    重新入队
+                  </button>
+                  {job.status === 'failed' && job.provider !== 'clipboard' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrawerOpen(false);
+                        onFallbackClipboardJob(job);
+                      }}
+                      className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 rounded-full text-[12px] font-semibold bg-secondaryContainer text-onSecondaryContainer m3-state"
+                    >
+                      <ClipboardCopy size={13} />
+                      改用剪贴板
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
 
     return (
       <div
@@ -701,9 +1133,129 @@ export function AnalysisQueueBar({
     );
   };
 
-  const drawerModal =
-    drawerMounted && typeof document !== 'undefined'
-      ? createPortal(
+  const drawerModal = isMobileApp ? (
+    <M3ModalBottomSheet
+      open={drawerOpen}
+      onClose={() => setDrawerOpen(false)}
+      title={drawerHeading}
+      maxWidthClass="sm:max-w-2xl"
+      zIndexClass="z-[95]"
+      disableBackHandler
+      trailing={
+        finishedJobs.length > 0 ? (
+          <button
+            type="button"
+            onPointerDown={headerClearRipple.onPointerDown}
+            onClick={onClearFinished}
+            aria-label="清空已结束队列"
+            className="min-h-[40px] inline-flex items-center gap-1 px-3 rounded-full text-[12px] font-semibold bg-surfaceContainerHigh text-onSurface m3-state"
+          >
+            <M3RippleLayer ripples={headerClearRipple.ripples} />
+            <span className="relative z-10 inline-flex items-center gap-1">
+              <Trash2 size={13} />
+              清空
+            </span>
+          </button>
+        ) : undefined
+      }
+    >
+      <div className="space-y-4">
+        {/* 队列汇总胶囊 */}
+        <div className="flex items-center gap-1.5 flex-wrap px-0.5">
+          <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold fl-badge-sky tabular-nums">
+            共 {summary.total} 项
+          </span>
+          {summary.waitingCount > 0 && (
+            <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-secondaryContainer text-onSecondaryContainer tabular-nums">
+              待发送 {summary.waitingCount}
+            </span>
+          )}
+          <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-surfaceContainerHigh text-onSurfaceVariant tabular-nums">
+            解析中 {summary.runningCount}
+          </span>
+          <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-surfaceContainerHigh text-onSurfaceVariant tabular-nums">
+            排队 {summary.queuedCount}
+          </span>
+          <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-surfaceContainerHigh text-onSurfaceVariant tabular-nums">
+            已完成 {summary.completedCount}
+          </span>
+          {summary.failedCount > 0 && (
+            <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold fl-badge-rose tabular-nums">
+              失败 {summary.failedCount}
+            </span>
+          )}
+          {summary.cancelledCount > 0 && (
+            <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-surfaceContainerHigh text-onSurfaceVariant tabular-nums">
+              已取消 {summary.cancelledCount}
+            </span>
+          )}
+        </div>
+
+        {jobs.length === 0 ? (
+          <div className="rounded-[20px] bg-surfaceContainer py-12 text-center text-[13px] text-onSurfaceVariant">
+            当前解析队列为空
+          </div>
+        ) : (
+          <>
+            {runningJobs.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="text-[13px] font-semibold text-primary px-1">
+                  正在解析（{runningJobs.length}）
+                </div>
+                <div className="space-y-2.5">
+                  {runningJobs.map((job) => renderJobCard(job))}
+                </div>
+              </section>
+            )}
+
+            {waitingJobs.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 px-1 flex-wrap">
+                  <span className="text-[13px] font-semibold text-primary">
+                    待发送暂存队列（{waitingJobs.length} · 可拖拽调序）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onStartWaitingJobs?.()}
+                    className="min-h-[42px] inline-flex items-center gap-1.5 px-4 rounded-full text-[12px] font-semibold bg-primary text-onPrimary m3-state"
+                  >
+                    <Send size={13} />
+                    开始发送解析 ({waitingJobs.length} 题)
+                  </button>
+                </div>
+                <div className="space-y-2.5">
+                  {waitingJobs.map((job, idx) => renderJobCard(job, { waitingIdx: idx }))}
+                </div>
+              </section>
+            )}
+
+            {queuedJobs.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="text-[13px] font-semibold text-primary px-1">
+                  等待解析队列（{queuedJobs.length} · 可拖拽调序）
+                </div>
+                <div className="space-y-2.5">
+                  {queuedJobs.map((job, idx) => renderJobCard(job, { queuedIdx: idx }))}
+                </div>
+              </section>
+            )}
+
+            {finishedJobs.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="text-[13px] font-semibold text-onSurfaceVariant px-1">
+                  已结束记录（{finishedJobs.length}）
+                </div>
+                <div className="space-y-2.5">
+                  {finishedJobs.map((job) => renderJobCard(job))}
+                </div>
+              </section>
+            )}
+          </>
+        )}
+      </div>
+    </M3ModalBottomSheet>
+  ) : drawerMounted && typeof document !== 'undefined' ? (
+    createPortal(
           <div
             className={`fixed inset-0 z-[95] flex items-end sm:items-center justify-center transition-colors duration-240 ease-out ${
               drawerVisible ? 'bg-black/55' : 'bg-black/0 pointer-events-none'
@@ -852,7 +1404,7 @@ export function AnalysisQueueBar({
           </div>,
           document.body,
         )
-      : null;
+  ) : null;
 
   return (
     <>

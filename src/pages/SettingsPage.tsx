@@ -19,7 +19,13 @@ import {
   Cpu,
   Wand2,
   PauseCircle,
+  Check,
+  Code2,
+  FileSearch,
+  Info,
+  RotateCcw,
 } from 'lucide-react';
+import appIconUrl from '../assets/app-icon.png';
 import {
   AppSettingsState,
   AppSnapshot,
@@ -30,8 +36,12 @@ import {
 import {
   antigravityBridgeApi,
   controlLocalBridge,
+  DEEPSEEK_EFFORTS,
+  DEEPSEEK_MODELS,
+  DeepSeekReasoningEffort,
   formatErrorMessage,
   formatSelectionSummary,
+  GEMINI_MODELS,
   getLocalBridgeStatus,
   getProviderCatalog,
   hasAntigravityConfig,
@@ -43,12 +53,24 @@ import {
   VariantAdaptConfig,
 } from '../services/llmService';
 import {
+  M3_THEME_SEEDS,
+  normalizeMobileThemePreference,
   TabAnimationMode,
   THEME_SEEDS,
+  THEME_STYLE_OPTIONS,
   ThemeMode,
   ThemeSeedId,
+  ThemeStyleVariant,
 } from '../theme/materialYou';
+import { FlSelect } from '../components/FlSelect';
+import { M3RippleLayer, useM3Ripple } from '../components/M3Ripple';
 import {
+  ExpressiveScallopBadge,
+  M3ConnectedButtonGroup,
+  M3ModalBottomSheet,
+  M3SegmentedList,
+  M3SegmentedListItem,
+  M3Switch,
   PrismGroupedSection,
   PrismListRow,
   PrismSegmentedControl,
@@ -82,6 +104,44 @@ interface PendingImportBundle {
   practiceCount: number;
 }
 
+type MobileSettingsSheet =
+  | null
+  | 'appearance'
+  | 'bridge'
+  | 'gemini'
+  | 'deepseek'
+  | 'import'
+  | 'reset'
+  | 'about';
+
+const M3SettingsButton: React.FC<
+  React.ButtonHTMLAttributes<HTMLButtonElement> & { className?: string }
+> = ({ className = '', children, onPointerDown, ...rest }) => {
+  const { ripples, onPointerDown: triggerRipple } = useM3Ripple();
+  return (
+    <button
+      type="button"
+      {...rest}
+      onPointerDown={(e) => {
+        triggerRipple(e);
+        onPointerDown?.(e);
+      }}
+      className={`m3-state ${className}`}
+    >
+      <M3RippleLayer ripples={ripples} />
+      <span className="relative z-10 inline-flex items-center justify-center gap-1.5">
+        {children}
+      </span>
+    </button>
+  );
+};
+
+const MOBILE_THEME_MODE_LABELS: Record<string, string> = {
+  dark: '深色',
+  light: '浅色',
+  system: '跟随系统',
+};
+
 const SettingsPageInner: React.FC<SettingsPageProps> = ({
   settings,
   snapshot,
@@ -110,13 +170,38 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
   const [importStrategy, setImportStrategy] = useState<'merge' | 'overwrite'>('merge');
   const [includeSettingsInMerge, setIncludeSettingsInMerge] = useState(false);
   const [confirmResetDemo, setConfirmResetDemo] = useState(false);
+  const [activeSheet, setActiveSheet] = useState<MobileSettingsSheet>(null);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [mergeDemoBusy, setMergeDemoBusy] = useState(false);
 
   const pendingImportRef = useRef(false);
   pendingImportRef.current = Boolean(pendingImport);
+  const activeSheetRef = useRef<MobileSettingsSheet>(null);
+  activeSheetRef.current = activeSheet;
+
+  const closeMobileSheet = () => {
+    setActiveSheet(null);
+    if (activeSheetRef.current === 'import') {
+      setPendingImport(null);
+    }
+    if (activeSheetRef.current === 'bridge') {
+      setAgyTestRes(null);
+    }
+    if (activeSheetRef.current === 'gemini') {
+      setGeminiTestRes(null);
+    }
+    if (activeSheetRef.current === 'deepseek') {
+      setDeepseekTestRes(null);
+    }
+  };
 
   useEffect(() => {
     if (!isTabActive) return;
     return registerBackHandler(95, () => {
+      if (activeSheetRef.current !== null) {
+        closeMobileSheet();
+        return true;
+      }
       if (pendingImportRef.current) {
         setPendingImport(null);
         return true;
@@ -308,6 +393,9 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
       });
       setImportStrategy('merge');
       setIncludeSettingsInMerge(false);
+      if (isMobileApp) {
+        setActiveSheet('import');
+      }
     } catch (err) {
       setBackupErr(`读取导入文件失败: ${formatErrorMessage(err)}`);
     }
@@ -359,6 +447,9 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
         );
       }
       setPendingImport(null);
+      if (isMobileApp) {
+        setActiveSheet(null);
+      }
     } catch (err) {
       setBackupErr(`执行同步失败: ${formatErrorMessage(err)}`);
     }
@@ -386,6 +477,814 @@ const SettingsPageInner: React.FC<SettingsPageProps> = ({
 
   const floatingNav = settings.theme.floatingNav ?? true;
   const tabAnimation: TabAnimationMode = settings.theme.tabAnimation ?? 'slide';
+
+  if (isMobileApp) {
+    const mobileTheme = normalizeMobileThemePreference(settings.theme);
+    const currentSeed =
+      M3_THEME_SEEDS.find((s) => s.id === mobileTheme.seedId) ?? M3_THEME_SEEDS[0];
+    const currentStyleMeta =
+      THEME_STYLE_OPTIONS.find((opt) => opt.value === mobileTheme.style) ?? THEME_STYLE_OPTIONS[0];
+    const agyConfigured = hasAntigravityConfig(settings.ai);
+    const geminiConfigured = Boolean(settings.ai.apiKey.trim());
+    const deepseekConfigured = hasDeepSeekKey(settings.ai);
+    const agyCachedCount = settings.ai.antigravityModelsCache?.length ?? 0;
+
+    const patchMobileTheme = (patch: Partial<AppSettingsState['theme']>) => {
+      const normalized = normalizeMobileThemePreference({
+        ...settings.theme,
+        ...patch,
+      });
+      void onUpdateSettings({
+        ...settings,
+        theme: {
+          ...settings.theme,
+          ...normalized,
+        },
+      });
+    };
+
+    return (
+      <div className="space-y-5 max-w-3xl mx-auto">
+        {(backupMsg || backupErr || copyToast) && (
+          <div
+            className={`rounded-[16px] px-4 py-3 text-[13px] flex items-start gap-2 ${
+              backupErr
+                ? 'bg-errorContainer text-onErrorContainer'
+                : 'bg-secondaryContainer text-onSecondaryContainer'
+            }`}
+          >
+            {backupErr ? (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
+            <span className="flex-1 leading-snug break-words">
+              {backupErr || backupMsg || copyToast}
+            </span>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => {
+                setBackupErr('');
+                setBackupMsg('');
+                setCopyToast('');
+              }}
+              className="w-8 h-8 -my-1 -mr-1 rounded-full flex items-center justify-center shrink-0"
+            >
+              <Check className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* 分组 1：错题与解析行为 */}
+        <M3SegmentedList title="错题与解析行为">
+          <M3SegmentedListItem
+            leadingIcon={PauseCircle}
+            title="队列等待模式（暂存待发）"
+            subtitle="离线连拍先存本地，需在顶部队列页手动点击发送"
+            trailing={
+              <M3Switch
+                checked={Boolean(settings.ai.queueHoldMode)}
+                ariaLabel="队列等待模式（暂存待发）"
+                onChange={(checked) => void updateAi({ queueHoldMode: checked })}
+              />
+            }
+            onClick={() => void updateAi({ queueHoldMode: !settings.ai.queueHoldMode })}
+          />
+          <M3SegmentedListItem
+            leadingIcon={FileSearch}
+            title="先核对题干再解析"
+            subtitle="识图后先微调绝对值与上下标，再加入解析队列"
+            trailing={
+              <M3Switch
+                checked={Boolean(settings.ai.confirmStemBeforeSolve)}
+                ariaLabel="先核对题干再解析"
+                onChange={(checked) => void updateAi({ confirmStemBeforeSolve: checked })}
+              />
+            }
+            onClick={() =>
+              void updateAi({ confirmStemBeforeSolve: !settings.ai.confirmStemBeforeSolve })
+            }
+          />
+          <M3SegmentedListItem
+            leadingIcon={Code2}
+            title="云端 Python 代码验算"
+            subtitle="在 Gemini API 调用中运行沙盒核验方程与数值"
+            trailing={
+              <M3Switch
+                checked={Boolean(settings.ai.enableCodeExecution)}
+                ariaLabel="云端 Python 代码验算"
+                onChange={(checked) => void updateAi({ enableCodeExecution: checked })}
+              />
+            }
+            onClick={() =>
+              void updateAi({ enableCodeExecution: !settings.ai.enableCodeExecution })
+            }
+          />
+        </M3SegmentedList>
+
+        {/* 分组 2：外观与主题 */}
+        <M3SegmentedList title="外观与主题">
+          <M3SegmentedListItem
+            leadingIcon={Palette}
+            title="外观主题与色彩"
+            subtitle={`${MOBILE_THEME_MODE_LABELS[mobileTheme.mode] ?? '深色'} · ${currentSeed.name} · ${currentStyleMeta.label}`}
+            trailing={
+              <span
+                className="w-4 h-4 rounded-full shrink-0"
+                style={{ backgroundColor: currentSeed.previewHex }}
+              />
+            }
+            showChevron
+            onClick={() => setActiveSheet('appearance')}
+          />
+        </M3SegmentedList>
+
+        {/* 分组 3：AI 与局域网直连 */}
+        <M3SegmentedList title="AI 与局域网直连">
+          <M3SegmentedListItem
+            leadingIcon={Server}
+            title="Antigravity 电脑端局域网直连"
+            subtitle={
+              agyConfigured
+                ? `已配对 · ${settings.ai.antigravityHost?.trim()}`
+                : '未配置 · 点击填写地址与配对 Token'
+            }
+            trailing={
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                  agyConfigured
+                    ? 'fl-badge-sage'
+                    : 'bg-surfaceContainerHigh text-onSurfaceVariant'
+                }`}
+              >
+                {agyConfigured ? '已配对' : '未配置'}
+              </span>
+            }
+            showChevron
+            onClick={() => setActiveSheet('bridge')}
+          />
+          <M3SegmentedListItem
+            leadingIcon={Sparkles}
+            title="Gemini API 配置"
+            subtitle={
+              geminiConfigured
+                ? `已配置密钥 · ${settings.ai.model || 'gemini-4-hydrogen'}`
+                : '未配置密钥 · 点击填写 Key 与代理'
+            }
+            trailing={
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                  geminiConfigured
+                    ? 'fl-badge-sage'
+                    : 'bg-surfaceContainerHigh text-onSurfaceVariant'
+                }`}
+              >
+                {geminiConfigured ? '已就绪' : '未配置'}
+              </span>
+            }
+            showChevron
+            onClick={() => setActiveSheet('gemini')}
+          />
+          <M3SegmentedListItem
+            leadingIcon={Cpu}
+            title="DeepSeek API 配置"
+            subtitle={
+              deepseekConfigured
+                ? `已配置密钥 · ${settings.ai.deepseekModel || 'deepseek-flash'}`
+                : '未配置密钥 · 支持四档思考强度'
+            }
+            trailing={
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                  deepseekConfigured
+                    ? 'fl-badge-sage'
+                    : 'bg-surfaceContainerHigh text-onSurfaceVariant'
+                }`}
+              >
+                {deepseekConfigured ? '已就绪' : '未配置'}
+              </span>
+            }
+            showChevron
+            onClick={() => setActiveSheet('deepseek')}
+          />
+        </M3SegmentedList>
+
+        {/* 分组 4：数据与备份 */}
+        <M3SegmentedList title="数据与备份">
+          <M3SegmentedListItem
+            leadingIcon={Download}
+            title="导出错题同步包"
+            subtitle={`导出 ${snapshot.mistakes.length} 道错题与学情 JSON`}
+            showChevron
+            onClick={handleExportMistakesPack}
+          />
+          <M3SegmentedListItem
+            leadingIcon={Database}
+            title="导出全量备份"
+            subtitle="包含错题、学情与当前设置"
+            showChevron
+            onClick={handleExportFullBackup}
+          />
+          <label className="m3-seg-item min-h-[60px] px-4 py-3 flex items-center gap-4 text-left w-full cursor-pointer m3-state">
+            <Upload className="relative z-10 w-[22px] h-[22px] shrink-0 text-onSurfaceVariant" />
+            <div className="relative z-10 min-w-0 flex-1">
+              <div className="text-[15px] font-medium leading-snug text-onSurface">
+                导入合并或恢复
+              </div>
+              <div className="text-[13px] leading-snug mt-0.5 text-onSurfaceVariant">
+                选择 JSON 文件后支持兼容合并或完全覆盖
+              </div>
+            </div>
+            <input
+              type="file"
+              accept="application/json"
+              className="hidden"
+              onChange={handleSelectImportFile}
+            />
+          </label>
+          <M3SegmentedListItem
+            leadingIcon={RotateCcw}
+            title="重置为样例数据"
+            subtitle="清空当前记录并还原初始上海高考数学样例"
+            showChevron
+            onClick={() => setActiveSheet('reset')}
+          />
+        </M3SegmentedList>
+
+        {/* 分组 5：关于 */}
+        <M3SegmentedList title="关于">
+          <M3SegmentedListItem
+            leading={
+              <img
+                src={appIconUrl}
+                alt="沪数研习"
+                className="w-11 h-11 rounded-[14px] object-cover shrink-0"
+              />
+            }
+            title="沪数研习"
+            subtitle={`v1.0.0 · 本地已收录 ${snapshot.mistakes.length} 道错题`}
+            showChevron
+            onClick={() => setActiveSheet('about')}
+          />
+        </M3SegmentedList>
+
+        {/* ==================== 抽屉 1：外观主题与色彩 ==================== */}
+        <M3ModalBottomSheet
+          open={activeSheet === 'appearance'}
+          onClose={closeMobileSheet}
+          title="外观主题与色彩"
+          disableBackHandler
+        >
+          <div className="space-y-6">
+            <div className="space-y-2">
+              <div className="text-[13px] font-semibold text-onSurfaceVariant px-1">明暗模式</div>
+              <M3ConnectedButtonGroup<ThemeMode>
+                tone="primary"
+                value={mobileTheme.mode}
+                onChange={(mode) => patchMobileTheme({ mode })}
+                options={[
+                  { value: 'dark', label: '深色' },
+                  { value: 'light', label: '浅色' },
+                  { value: 'system', label: '跟随系统' },
+                ]}
+              />
+            </div>
+
+            <div className="space-y-3">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[13px] font-semibold text-onSurfaceVariant">动态种子色</span>
+                <span className="text-[12px] font-semibold text-primary">{currentSeed.name}</span>
+              </div>
+              <div className="grid grid-cols-4 gap-2 justify-items-center">
+                {M3_THEME_SEEDS.map((seed) => {
+                  const active = mobileTheme.seedId === seed.id;
+                  return (
+                    <button
+                      key={seed.id}
+                      type="button"
+                      aria-label={seed.name}
+                      aria-pressed={active}
+                      onClick={() => patchMobileTheme({ seedId: seed.id })}
+                      className="flex flex-col items-center gap-1.5 min-w-[48px] min-h-[48px] py-1 focus:outline-none"
+                    >
+                      <span
+                        className={`w-11 h-11 rounded-full flex items-center justify-center transition-transform duration-200 ease-m3-spring ${
+                          active
+                            ? 'ring-2 ring-primary ring-offset-2 ring-offset-surfaceContainerLow scale-105'
+                            : ''
+                        }`}
+                        style={{ backgroundColor: seed.previewHex }}
+                      >
+                        {active && <Check className="w-5 h-5 text-white stroke-[3]" />}
+                      </span>
+                      <span className="text-[11px] font-medium text-onSurfaceVariant truncate max-w-[64px]">
+                        {seed.name}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-[13px] font-semibold text-onSurfaceVariant px-1">色彩风格</div>
+              <M3ConnectedButtonGroup<ThemeStyleVariant>
+                tone="secondary"
+                value={mobileTheme.style ?? 'tonal_spot'}
+                onChange={(style) => patchMobileTheme({ style })}
+                options={THEME_STYLE_OPTIONS.map((opt) => ({
+                  value: opt.value,
+                  label: opt.label,
+                }))}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-[13px] font-semibold text-onSurfaceVariant px-1">切页动效</div>
+              <M3ConnectedButtonGroup<TabAnimationMode>
+                tone="secondary"
+                value={mobileTheme.tabAnimation ?? 'slide'}
+                onChange={(anim) => patchMobileTheme({ tabAnimation: anim })}
+                options={[
+                  { value: 'slide', label: '滑动' },
+                  { value: 'fade', label: '淡入' },
+                ]}
+              />
+            </div>
+          </div>
+        </M3ModalBottomSheet>
+
+        {/* ==================== 抽屉 2：Antigravity 局域网直连 ==================== */}
+        <M3ModalBottomSheet
+          open={activeSheet === 'bridge'}
+          onClose={closeMobileSheet}
+          title="电脑端局域网直连"
+          maxWidthClass="sm:max-w-xl"
+          disableBackHandler
+        >
+          <div className="space-y-4 pb-2">
+            <div className="m3-block p-3.5 text-[12px] text-onSurfaceVariant leading-relaxed">
+              填写电脑端 Antigravity 桥接地址（如{' '}
+              <code className="text-primary">http://192.168.1.12:18765</code>
+              ）与配对 Token；每次测试连通自动双向合并错题本（含 SVG 修改与删题同步）。
+              {agyCachedCount > 0 && (
+                <span className="block mt-1 text-onSurface font-medium tabular-nums">
+                  已缓存可用模型：{agyCachedCount} 个
+                </span>
+              )}
+            </div>
+
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant px-1">
+                局域网地址
+              </span>
+              <input
+                type="text"
+                value={settings.ai.antigravityHost ?? ''}
+                onChange={(e) => void updateAi({ antigravityHost: e.target.value })}
+                placeholder="http://192.168.1.12:18765"
+                className="m3-selectable w-full h-12 px-4 rounded-[16px] bg-surfaceContainerHigh text-[14px] font-mono text-onSurface placeholder:text-onSurfaceVariant focus:outline-none focus:ring-2 focus:ring-primary/40"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant px-1">
+                配对 Token
+              </span>
+              <input
+                type="password"
+                value={settings.ai.antigravityToken ?? ''}
+                onChange={(e) => void updateAi({ antigravityToken: e.target.value })}
+                placeholder="输入电脑端配对密钥"
+                className="m3-selectable w-full h-12 px-4 rounded-[16px] bg-surfaceContainerHigh text-[14px] font-mono text-onSurface placeholder:text-onSurfaceVariant focus:outline-none focus:ring-2 focus:ring-primary/40"
+              />
+            </label>
+
+            <M3SettingsButton
+              disabled={testingProvider !== null}
+              onClick={() => void handleTestProvider('antigravity')}
+              className="w-full min-h-[48px] px-5 rounded-full bg-primary text-onPrimary text-[14px] font-semibold disabled:opacity-50"
+            >
+              {testingProvider === 'antigravity' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Wifi className="w-4 h-4" />
+              )}
+              测试连接并双向同步
+            </M3SettingsButton>
+
+            {agyTestRes && (
+              <div
+                className={`rounded-[16px] px-4 py-3 text-[13px] flex items-start gap-2 ${
+                  agyTestRes.ok
+                    ? 'fl-badge-sage'
+                    : 'bg-errorContainer text-onErrorContainer'
+                }`}
+              >
+                {agyTestRes.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span className="leading-relaxed break-words">{agyTestRes.msg}</span>
+              </div>
+            )}
+          </div>
+        </M3ModalBottomSheet>
+
+        {/* ==================== 抽屉 3：Gemini API 配置 ==================== */}
+        <M3ModalBottomSheet
+          open={activeSheet === 'gemini'}
+          onClose={closeMobileSheet}
+          title="Gemini API 配置"
+          maxWidthClass="sm:max-w-xl"
+          disableBackHandler
+        >
+          <div className="space-y-4 pb-2">
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant px-1">
+                Gemini API Key
+              </span>
+              <input
+                type="password"
+                value={settings.ai.apiKey}
+                onChange={(e) => void updateAi({ apiKey: e.target.value })}
+                placeholder="AIzaSy...（仅存本机）"
+                className="m3-selectable w-full h-12 px-4 rounded-[16px] bg-surfaceContainerHigh text-[14px] font-mono text-onSurface placeholder:text-onSurfaceVariant focus:outline-none focus:ring-2 focus:ring-primary/40"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant px-1">
+                HTTP / SOCKS5 代理（可选）
+              </span>
+              <input
+                type="text"
+                value={settings.ai.proxyUrl}
+                onChange={(e) => void updateAi({ proxyUrl: e.target.value })}
+                placeholder="例如 http://127.0.0.1:7890"
+                className="m3-selectable w-full h-12 px-4 rounded-[16px] bg-surfaceContainerHigh text-[14px] font-mono text-onSurface placeholder:text-onSurfaceVariant focus:outline-none focus:ring-2 focus:ring-primary/40"
+              />
+            </label>
+
+            <div className="space-y-1.5">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant block px-1">
+                默认模型
+              </span>
+              <FlSelect
+                title="选择 Gemini 模型"
+                value={settings.ai.model || 'gemini-4-hydrogen'}
+                onChange={(v) => void updateAi({ model: v })}
+                options={GEMINI_MODELS.map((m) => ({ value: m.id, label: m.label }))}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant block px-1">
+                思考深度
+              </span>
+              <M3ConnectedButtonGroup<'high' | 'xhigh'>
+                tone="secondary"
+                value={settings.ai.geminiThinkingLevel === 'xhigh' ? 'xhigh' : 'high'}
+                onChange={(lvl) => void updateAi({ geminiThinkingLevel: lvl })}
+                options={[
+                  { value: 'high', label: 'High · 深度思考' },
+                  { value: 'xhigh', label: 'XHigh · 极限深度' },
+                ]}
+              />
+            </div>
+
+            <M3SettingsButton
+              disabled={testingProvider !== null}
+              onClick={() => void handleTestProvider('api')}
+              className="w-full min-h-[48px] px-5 rounded-full bg-primary text-onPrimary text-[14px] font-semibold disabled:opacity-50"
+            >
+              {testingProvider === 'api' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Wifi className="w-4 h-4" />
+              )}
+              测试连通性
+            </M3SettingsButton>
+
+            {geminiTestRes && (
+              <div
+                className={`rounded-[16px] px-4 py-3 text-[13px] flex items-start gap-2 ${
+                  geminiTestRes.ok
+                    ? 'fl-badge-sage'
+                    : 'bg-errorContainer text-onErrorContainer'
+                }`}
+              >
+                {geminiTestRes.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span className="leading-relaxed break-words">{geminiTestRes.msg}</span>
+              </div>
+            )}
+          </div>
+        </M3ModalBottomSheet>
+
+        {/* ==================== 抽屉 4：DeepSeek API 配置 ==================== */}
+        <M3ModalBottomSheet
+          open={activeSheet === 'deepseek'}
+          onClose={closeMobileSheet}
+          title="DeepSeek API 配置"
+          maxWidthClass="sm:max-w-xl"
+          disableBackHandler
+        >
+          <div className="space-y-4 pb-2">
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant px-1">
+                DeepSeek API Key
+              </span>
+              <input
+                type="password"
+                value={settings.ai.deepseekApiKey ?? ''}
+                onChange={(e) => void updateAi({ deepseekApiKey: e.target.value })}
+                placeholder="sk-...（仅存本机）"
+                className="m3-selectable w-full h-12 px-4 rounded-[16px] bg-surfaceContainerHigh text-[14px] font-mono text-onSurface placeholder:text-onSurfaceVariant focus:outline-none focus:ring-2 focus:ring-primary/40"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant px-1">
+                API Base URL
+              </span>
+              <input
+                type="text"
+                value={settings.ai.deepseekBaseUrl ?? 'https://api.deepseek.com'}
+                onChange={(e) => void updateAi({ deepseekBaseUrl: e.target.value })}
+                placeholder="https://api.deepseek.com"
+                className="m3-selectable w-full h-12 px-4 rounded-[16px] bg-surfaceContainerHigh text-[14px] font-mono text-onSurface placeholder:text-onSurfaceVariant focus:outline-none focus:ring-2 focus:ring-primary/40"
+              />
+            </label>
+
+            <div className="space-y-1.5">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant block px-1">
+                默认模型
+              </span>
+              <FlSelect
+                title="选择 DeepSeek 模型"
+                value={settings.ai.deepseekModel ?? 'deepseek-flash'}
+                onChange={(v) => void updateAi({ deepseekModel: v })}
+                options={DEEPSEEK_MODELS.map((m) => ({ value: m.id, label: m.label }))}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-[12px] font-semibold text-onSurfaceVariant block px-1">
+                思考强度
+              </span>
+              <M3ConnectedButtonGroup<DeepSeekReasoningEffort>
+                tone="secondary"
+                value={settings.ai.deepseekReasoningEffort ?? 'high'}
+                onChange={(v) =>
+                  void updateAi({
+                    deepseekReasoningEffort: v,
+                    deepseekThinking: v !== 'none',
+                  })
+                }
+                options={DEEPSEEK_EFFORTS.map((e) => ({
+                  value: e.id,
+                  label: e.shortLabel,
+                }))}
+              />
+            </div>
+
+            <M3SettingsButton
+              disabled={testingProvider !== null}
+              onClick={() => void handleTestProvider('deepseek')}
+              className="w-full min-h-[48px] px-5 rounded-full bg-primary text-onPrimary text-[14px] font-semibold disabled:opacity-50"
+            >
+              {testingProvider === 'deepseek' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Wifi className="w-4 h-4" />
+              )}
+              测试连通性
+            </M3SettingsButton>
+
+            {deepseekTestRes && (
+              <div
+                className={`rounded-[16px] px-4 py-3 text-[13px] flex items-start gap-2 ${
+                  deepseekTestRes.ok
+                    ? 'fl-badge-sage'
+                    : 'bg-errorContainer text-onErrorContainer'
+                }`}
+              >
+                {deepseekTestRes.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span className="leading-relaxed break-words">{deepseekTestRes.msg}</span>
+              </div>
+            )}
+          </div>
+        </M3ModalBottomSheet>
+
+        {/* ==================== 抽屉 5：导入合并或恢复 ==================== */}
+        <M3ModalBottomSheet
+          open={activeSheet === 'import' && Boolean(pendingImport)}
+          onClose={closeMobileSheet}
+          title="导入数据"
+          disableBackHandler
+        >
+          {pendingImport && (
+            <div className="space-y-4">
+              <div className="m3-block p-4 space-y-1">
+                <div className="text-[14px] font-bold text-primary break-all">
+                  {pendingImport.fileName}
+                </div>
+                <div className="text-[12px] text-onSurfaceVariant tabular-nums">
+                  包含 {pendingImport.mistakeCount} 道错题
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-[13px] font-semibold text-onSurfaceVariant px-1">导入方式</div>
+                <M3ConnectedButtonGroup<'merge' | 'overwrite'>
+                  tone="primary"
+                  value={importStrategy}
+                  onChange={setImportStrategy}
+                  options={[
+                    { value: 'merge', label: '兼容合并' },
+                    { value: 'overwrite', label: '完全覆盖' },
+                  ]}
+                />
+              </div>
+
+              {importStrategy === 'merge' ? (
+                <div className="space-y-3">
+                  <p className="text-[12px] text-onSurfaceVariant leading-relaxed px-1">
+                    按题干指纹与标识自动去重合并，保留双方新增错题并取较完整的解析、图解与最新复习进度。
+                  </p>
+                  {pendingImport.hasSettings && (
+                    <div
+                      onClick={() => setIncludeSettingsInMerge((v) => !v)}
+                      className="m3-block min-h-[56px] px-4 py-2 flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <span className="text-[13px] font-medium text-onSurface">
+                        同时导入文件中的 AI 与外观设置
+                      </span>
+                      <M3Switch
+                        checked={includeSettingsInMerge}
+                        ariaLabel="同时导入文件中的 AI 与外观设置"
+                        onChange={setIncludeSettingsInMerge}
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-[16px] bg-errorContainer text-onErrorContainer px-4 py-3 text-[13px] leading-relaxed">
+                  完全覆盖会清空本机现有记录并替换为导入文件中的全部内容，请确认操作。
+                </div>
+              )}
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <M3SettingsButton
+                  onClick={closeMobileSheet}
+                  className="flex-1 min-h-[48px] rounded-full bg-surfaceContainerHigh text-onSurface text-[14px] font-semibold"
+                >
+                  取消
+                </M3SettingsButton>
+                <M3SettingsButton
+                  onClick={() => void handleConfirmImport()}
+                  className={`flex-1 min-h-[48px] rounded-full text-[14px] font-semibold ${
+                    importStrategy === 'merge'
+                      ? 'bg-primary text-onPrimary'
+                      : 'bg-error text-onError'
+                  }`}
+                >
+                  {importStrategy === 'merge' ? '确认导入' : '确认覆盖'}
+                </M3SettingsButton>
+              </div>
+            </div>
+          )}
+        </M3ModalBottomSheet>
+
+        {/* ==================== 抽屉 6：重置为样例数据确认 ==================== */}
+        <M3ModalBottomSheet
+          open={activeSheet === 'reset'}
+          onClose={() => {
+            if (!resetBusy && !mergeDemoBusy) setActiveSheet(null);
+          }}
+          title="样例数据管理"
+          dismissDisabled={resetBusy || mergeDemoBusy}
+          disableBackHandler
+        >
+          <div className="space-y-4">
+            <div className="m3-block p-4 text-[13px] text-onSurfaceVariant leading-relaxed">
+              你可以选择「兼容合并」追加样例体验题（保留本机原有错题），或「完全重置」清空现有记录并还原初始上海高考数学样例。
+            </div>
+
+            <M3SettingsButton
+              disabled={resetBusy || mergeDemoBusy}
+              onClick={async () => {
+                setMergeDemoBusy(true);
+                try {
+                  await handleMergeDemo();
+                  setActiveSheet(null);
+                } finally {
+                  setMergeDemoBusy(false);
+                }
+              }}
+              className="w-full min-h-[48px] rounded-full bg-secondaryContainer text-onSecondaryContainer text-[14px] font-semibold disabled:opacity-50"
+            >
+              {mergeDemoBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Layers className="w-4 h-4" />
+              )}
+              兼容合并样例（保留现有记录）
+            </M3SettingsButton>
+
+            <div className="flex items-center gap-2.5">
+              <M3SettingsButton
+                disabled={resetBusy || mergeDemoBusy}
+                onClick={() => setActiveSheet(null)}
+                className="flex-1 min-h-[48px] rounded-full bg-surfaceContainerHigh text-onSurface text-[14px] font-semibold disabled:opacity-50"
+              >
+                取消
+              </M3SettingsButton>
+              <M3SettingsButton
+                disabled={resetBusy || mergeDemoBusy}
+                onClick={async () => {
+                  setResetBusy(true);
+                  try {
+                    await onImportDemo('overwrite');
+                    setBackupErr('');
+                    setBackupMsg('已重置为纯上海高考数学样例数据。');
+                    setActiveSheet(null);
+                  } finally {
+                    setResetBusy(false);
+                  }
+                }}
+                className="flex-1 min-h-[48px] rounded-full bg-error text-onError text-[14px] font-semibold disabled:opacity-50"
+              >
+                {resetBusy ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-4 h-4" />
+                )}
+                确认重置
+              </M3SettingsButton>
+            </div>
+          </div>
+        </M3ModalBottomSheet>
+
+        {/* ==================== 抽屉 7：关于应用 ==================== */}
+        <M3ModalBottomSheet
+          open={activeSheet === 'about'}
+          onClose={closeMobileSheet}
+          title="关于沪数研习"
+          disableBackHandler
+        >
+          <div className="space-y-4">
+            <div className="flex flex-col items-center text-center space-y-2.5 py-2">
+              <ExpressiveScallopBadge
+                variant="scallop12"
+                size={76}
+                fillClassName="text-primaryContainer"
+              >
+                <img
+                  src={appIconUrl}
+                  alt="沪数研习"
+                  className="w-12 h-12 rounded-[14px] object-cover"
+                />
+              </ExpressiveScallopBadge>
+              <div>
+                <div className="text-[18px] font-bold text-onSurface">沪数研习</div>
+                <div className="text-[12px] text-onSurfaceVariant mt-0.5 tabular-nums">
+                  v1.0.0 · 本地已收录 {snapshot.mistakes.length} 道错题
+                </div>
+              </div>
+            </div>
+
+            <div className="m3-block p-4 space-y-1.5">
+              <div className="text-[13px] font-semibold text-onSurface flex items-center gap-1.5">
+                <Info className="w-4 h-4 text-primary" />
+                上海高考数学 · 学情诊断引擎
+              </div>
+              <p className="text-[12px] text-onSurfaceVariant leading-relaxed">
+                依据沪教版新教材 14 大模块与前置知识 DAG 图谱，结合 FSRS 记忆调度算法与 2D/3D 交互矢量图解，实现拍照录题、规范解析与抗遗忘复习闭环。
+              </p>
+            </div>
+
+            <div className="m3-block p-4 space-y-1.5">
+              <div className="text-[13px] font-semibold text-onSurface">设计系统</div>
+              <p className="text-[12px] text-onSurfaceVariant leading-relaxed">
+                Android 手机端采用 Material 3 Expressive 纯 Tonal Elevation 视觉架构与动态 HCT 种子色引擎，桌面端保持双栏高效工作台。
+              </p>
+            </div>
+          </div>
+        </M3ModalBottomSheet>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-5 max-w-4xl mx-auto">

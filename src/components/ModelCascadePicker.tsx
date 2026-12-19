@@ -9,6 +9,9 @@ import {
   normalizeSelection,
 } from '../services/llmService';
 import { registerBackHandler } from '../utils/backNavigation';
+import { isAndroidApp } from '../utils/platform';
+import { M3RippleLayer, useM3Ripple } from './M3Ripple';
+import { M3ModalBottomSheet, M3SegmentedList, M3SegmentedListItem } from './PrismUI';
 
 interface ModelCascadePickerProps {
   open: boolean;
@@ -16,6 +19,7 @@ interface ModelCascadePickerProps {
   value: MistakeAnalyzeSelection;
   includeClipboard?: boolean;
   title?: string;
+  isMobileApp?: boolean;
   onSelect: (next: MistakeAnalyzeSelection) => void;
   onClose: () => void;
 }
@@ -32,14 +36,18 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
   value,
   includeClipboard = false,
   title = '选择模型与思考强度',
+  isMobileApp,
   onSelect,
   onClose,
 }) => {
+  const useMobileSheet = isMobileApp ?? isAndroidApp();
   const [mounted, setMounted] = useState(open);
   const [visible, setVisible] = useState(false);
   const [level, setLevel] = useState<0 | 1 | 2>(0);
   const [draftProvider, setDraftProvider] = useState<MistakeProviderId>(value.provider);
   const [draftModel, setDraftModel] = useState<string>(value.model);
+  const backRipple = useM3Ripple();
+  const closeRipple = useM3Ripple();
 
   const catalog = getProviderCatalog(settings, includeClipboard);
   const activeProviderEntry = catalog.find((p) => p.id === draftProvider) ?? catalog[0];
@@ -71,6 +79,7 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  // 统一由优先级 105 的返回处理器接管：Level 1/2 优先退回上一级，Level 0 才关闭抽屉
   useEffect(() => {
     if (!open) return;
     const unreg = registerBackHandler(105, () => {
@@ -90,8 +99,6 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
       window.removeEventListener('keydown', onKey);
     };
   }, [open, onClose]);
-
-  if (!mounted || typeof document === 'undefined') return null;
 
   const handleChooseProvider = (pid: MistakeProviderId) => {
     setDraftProvider(pid);
@@ -115,6 +122,154 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
     });
     onClose();
   };
+
+  const currentHeading =
+    level === 0
+      ? title
+      : level === 1
+        ? `${activeProviderEntry.label} · 选择模型`
+        : `${activeModelEntry.label} · 思考强度`;
+
+  if (useMobileSheet) {
+    return (
+      <M3ModalBottomSheet
+        open={open}
+        onClose={onClose}
+        title={currentHeading}
+        maxWidthClass="sm:max-w-md"
+        zIndexClass="z-[115]"
+        disableBackHandler
+        leading={
+          level > 0 ? (
+            <button
+              type="button"
+              onPointerDown={backRipple.onPointerDown}
+              onClick={() => setLevel((prev) => (prev === 2 ? 1 : 0))}
+              aria-label="返回上一级"
+              className="m3-icon-btn text-onSurface shrink-0"
+            >
+              <M3RippleLayer ripples={backRipple.ripples} />
+              <ArrowLeft className="relative z-10 w-5 h-5" />
+            </button>
+          ) : undefined
+        }
+        trailing={
+          level > 0 ? (
+            <button
+              type="button"
+              onPointerDown={closeRipple.onPointerDown}
+              onClick={onClose}
+              aria-label="关闭弹窗"
+              className="m3-icon-btn text-onSurfaceVariant shrink-0"
+            >
+              <M3RippleLayer ripples={closeRipple.ripples} />
+              <X className="relative z-10 w-5 h-5" />
+            </button>
+          ) : undefined
+        }
+      >
+        <div className="space-y-3">
+          {/* 层级面包屑 */}
+          <div className="flex items-center justify-center gap-1.5 text-[12px] text-onSurfaceVariant">
+            <span className={level === 0 ? 'text-primary font-semibold' : ''}>提供商</span>
+            <span>/</span>
+            <span className={level === 1 ? 'text-primary font-semibold' : ''}>模型类型</span>
+            <span>/</span>
+            <span className={level === 2 ? 'text-primary font-semibold' : ''}>思考强度</span>
+          </div>
+
+          {/* 三级从右向左滑动覆盖视口 */}
+          <div className="overflow-hidden w-full">
+            <div
+              className="flex w-[300%] transition-transform duration-260 ease-m3 will-change-transform"
+              style={{ transform: `translate3d(-${level * 33.333333}%, 0, 0)` }}
+            >
+              {/* Level 0: 提供商 */}
+              <div className="w-1/3 shrink-0 pr-1">
+                <M3SegmentedList>
+                  {catalog.map((prov) => {
+                    const isSelected = value.provider === prov.id;
+                    return (
+                      <M3SegmentedListItem
+                        key={prov.id}
+                        active={isSelected}
+                        showChevron
+                        onClick={() => handleChooseProvider(prov.id)}
+                        className={isSelected ? '' : 'bg-surfaceContainer'}
+                        title={
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span>{prov.label}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold leading-none ${
+                                prov.configured ? 'fl-badge-sage' : 'fl-badge-amber'
+                              }`}
+                            >
+                              {prov.configured ? '已就绪' : '待配置'}
+                            </span>
+                          </div>
+                        }
+                        subtitle={prov.subtitle}
+                      />
+                    );
+                  })}
+                </M3SegmentedList>
+              </div>
+
+              {/* Level 1: 模型类型 */}
+              <div className="w-1/3 shrink-0 px-0.5">
+                <M3SegmentedList>
+                  {activeProviderEntry.models.map((mod) => {
+                    const isSelected =
+                      value.provider === activeProviderEntry.id && value.model === mod.id;
+                    return (
+                      <M3SegmentedListItem
+                        key={mod.id}
+                        active={isSelected}
+                        showChevron
+                        onClick={() => handleChooseModel(mod.id)}
+                        className={isSelected ? '' : 'bg-surfaceContainer'}
+                        title={mod.label}
+                        subtitle={mod.hint || `${mod.efforts.length} 档思考强度可选`}
+                      />
+                    );
+                  })}
+                </M3SegmentedList>
+              </div>
+
+              {/* Level 2: 思考强度 */}
+              <div className="w-1/3 shrink-0 pl-1">
+                <M3SegmentedList>
+                  {activeModelEntry.efforts.map((eff) => {
+                    const isSelected =
+                      value.provider === activeProviderEntry.id &&
+                      value.model === activeModelEntry.id &&
+                      value.effort === eff.id;
+                    return (
+                      <M3SegmentedListItem
+                        key={eff.id}
+                        active={isSelected}
+                        onClick={() => handleChooseEffort(eff.id)}
+                        className={isSelected ? '' : 'bg-surfaceContainer'}
+                        title={eff.label}
+                        subtitle={eff.hint}
+                        trailing={
+                          isSelected ? (
+                            <Check className="w-5 h-5 text-onSecondaryContainer shrink-0" />
+                          ) : null
+                        }
+                      />
+                    );
+                  })}
+                </M3SegmentedList>
+              </div>
+            </div>
+          </div>
+        </div>
+      </M3ModalBottomSheet>
+    );
+  }
+
+  if (!mounted || typeof document === 'undefined') return null;
 
   return createPortal(
     <div
@@ -149,13 +304,7 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
               </button>
             )}
             <div className="min-w-0">
-              <div className="text-sm font-bold text-onSurface truncate">
-                {level === 0
-                  ? title
-                  : level === 1
-                    ? `${activeProviderEntry.label} · 选择模型`
-                    : `${activeModelEntry.label} · 思考强度`}
-              </div>
+              <div className="text-sm font-bold text-onSurface truncate">{currentHeading}</div>
               <div className="text-[11px] text-onSurfaceVariant flex items-center gap-1 mt-0.5">
                 <span className={level === 0 ? 'text-primary font-semibold' : ''}>提供商</span>
                 <span>/</span>

@@ -21,7 +21,56 @@ import { QuestionBankItem } from '../engine/irtPaperBuilder';
 import { KNOWLEDGE_POINTS } from '../data/shanghaiTaxonomy';
 import type { MistakeNavIntent } from './MistakesPage';
 import { registerBackHandler } from '../utils/backNavigation';
+import { M3RippleLayer, useM3Ripple } from '../components/M3Ripple';
+import {
+  ExpressiveScallopBadge,
+  M3ModalBottomSheet,
+  M3SegmentedList,
+  M3SegmentedListItem,
+  PrismCapsuleBar,
+} from '../components/PrismUI';
 import appIconUrl from '../assets/app-icon.png';
+
+const M3RippleTile: React.FC<{
+  onClick: () => void;
+  className?: string;
+  children: React.ReactNode;
+}> = ({ onClick, className = '', children }) => {
+  const { ripples, onPointerDown } = useM3Ripple();
+  return (
+    <button
+      type="button"
+      onPointerDown={onPointerDown}
+      onClick={onClick}
+      className={`text-left m3-state ${className}`}
+    >
+      <M3RippleLayer ripples={ripples} />
+      <div className="relative z-10">{children}</div>
+    </button>
+  );
+};
+
+const M3RippleButton: React.FC<
+  React.ButtonHTMLAttributes<HTMLButtonElement> & { className?: string }
+> = ({ className = '', children, onPointerDown, ...rest }) => {
+  const { ripples, onPointerDown: triggerRipple } = useM3Ripple();
+  return (
+    <button
+      type="button"
+      {...rest}
+      onPointerDown={(e) => {
+        triggerRipple(e);
+        onPointerDown?.(e);
+      }}
+      className={`m3-state ${className}`}
+    >
+      <M3RippleLayer ripples={ripples} />
+      <span className="relative z-10 inline-flex items-center justify-center gap-1.5">
+        {children}
+      </span>
+    </button>
+  );
+};
 
 interface DashboardPageProps {
   profile: ScientificProfile;
@@ -124,6 +173,278 @@ const DashboardPageInner: React.FC<DashboardPageProps> = ({
       statusFilter: 'all',
     });
   };
+
+  if (isMobileApp) {
+    const learningCount = Math.max(0, mistakes.length - masteredCount - dueMistakes.length);
+    const topMod = sortedModules[0];
+    const topWeaknessPct = Math.round((topMod?.weaknessScore ?? 0) * 100);
+
+    return (
+      <div className="space-y-4">
+        {/* 顶部备考指数 Hero 卡（纯 Tonal Elevation，零边框零阴影） */}
+        <section className="m3-hero-card p-5 space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <div className="text-[12px] font-semibold text-primary tracking-wide">
+                沪教版新教材 · 学情总览
+              </div>
+              <div className="flex items-baseline gap-1.5">
+                <span className="text-[36px] font-extrabold leading-none tracking-tight text-onSurface tabular-nums">
+                  {profile.overallReadiness}
+                </span>
+                <span className="text-[14px] font-semibold text-onSurfaceVariant">/ 100</span>
+              </div>
+              <p className="text-[13px] text-onSurfaceVariant tabular-nums leading-snug">
+                错题 {mistakes.length} 道 · 待巩固 {dueMistakes.length} 道 · 已掌握 {masteredCount} 道
+              </p>
+            </div>
+
+            <ExpressiveScallopBadge
+              variant="scallop12"
+              size={64}
+              fillClassName="text-primaryContainer"
+            >
+              <img
+                src={appIconUrl}
+                alt="沪数研习"
+                className="w-10 h-10 rounded-[12px] object-cover"
+              />
+            </ExpressiveScallopBadge>
+          </div>
+
+          <PrismCapsuleBar
+            segments={[
+              {
+                id: 'mastered',
+                value: masteredCount,
+                colorClass: 'bg-primary',
+                label: '已掌握',
+                displayValue: `${masteredCount} 道`,
+              },
+              {
+                id: 'due',
+                value: dueMistakes.length,
+                colorClass: 'bg-tertiary',
+                label: '待复习',
+                displayValue: `${dueMistakes.length} 道`,
+              },
+              {
+                id: 'learning',
+                value: learningCount,
+                colorClass: 'bg-secondary',
+                label: '攻坚中',
+                displayValue: `${learningCount} 道`,
+              },
+            ]}
+          />
+
+          <div className="flex items-center gap-2.5 flex-wrap pt-0.5">
+            <M3RippleButton
+              onClick={() => onNavigate('mistakes')}
+              className="flex-1 min-w-[140px] min-h-[48px] px-5 rounded-full bg-primary text-onPrimary text-[14px] font-semibold inline-flex items-center justify-center"
+            >
+              进入错题本 <ArrowRight className="w-4 h-4" />
+            </M3RippleButton>
+            {isEmpty && (
+              <M3RippleButton
+                onClick={onImportDemo}
+                className="min-h-[48px] px-4 rounded-full bg-secondaryContainer text-onSecondaryContainer text-[13px] font-semibold inline-flex items-center justify-center"
+              >
+                导入样例体验
+              </M3RippleButton>
+            )}
+          </div>
+        </section>
+
+        {/* 4 枚状态磁贴（2x2 纯 Tonal，零边框零阴影） */}
+        <div className="grid grid-cols-2 gap-3">
+          <M3RippleTile
+            onClick={() => onNavigateMistakes({ statusFilter: 'due', moduleId: 'ALL' })}
+            className="bg-surfaceContainerLow rounded-[20px] p-4 min-h-[112px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="w-10 h-10 rounded-[14px] fl-badge-amber inline-flex items-center justify-center shrink-0">
+                <Clock className="w-5 h-5" />
+              </span>
+              <ChevronRight className="w-4 h-4 text-onSurfaceVariant shrink-0" />
+            </div>
+            <div className="mt-3 text-[20px] font-extrabold text-onSurface tabular-nums leading-tight">
+              {dueMistakes.length} 道
+            </div>
+            <div className="text-[12px] text-onSurfaceVariant mt-0.5">待复习 · 临界抗遗忘</div>
+          </M3RippleTile>
+
+          <M3RippleTile
+            onClick={() => onNavigateMistakes({ statusFilter: 'all', moduleId: 'ALL' })}
+            className="bg-surfaceContainerLow rounded-[20px] p-4 min-h-[112px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="w-10 h-10 rounded-[14px] fl-badge-sage inline-flex items-center justify-center shrink-0">
+                {masteredCount > 0 ? (
+                  <CheckCircle2 className="w-5 h-5" />
+                ) : (
+                  <FileWarning className="w-5 h-5" />
+                )}
+              </span>
+              <ChevronRight className="w-4 h-4 text-onSurfaceVariant shrink-0" />
+            </div>
+            <div className="mt-3 text-[20px] font-extrabold text-onSurface tabular-nums leading-tight">
+              {mistakes.length} 道
+            </div>
+            <div className="text-[12px] text-onSurfaceVariant mt-0.5 tabular-nums">
+              全部错题 · 已掌握 {masteredCount}
+            </div>
+          </M3RippleTile>
+
+          <M3RippleTile
+            onClick={() => {
+              if (topMod) {
+                onNavigateMistakes({
+                  moduleId: topMod.moduleId,
+                  kpId: topFocusKpId,
+                  statusFilter: 'all',
+                });
+              } else {
+                onNavigateMistakes({ statusFilter: 'all', moduleId: 'ALL' });
+              }
+            }}
+            className="bg-surfaceContainerLow rounded-[20px] p-4 min-h-[112px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="w-10 h-10 rounded-[14px] fl-badge-rose inline-flex items-center justify-center shrink-0">
+                <Flame className="w-5 h-5" />
+              </span>
+              <ChevronRight className="w-4 h-4 text-onSurfaceVariant shrink-0" />
+            </div>
+            <div className="mt-3 text-[17px] font-extrabold text-onSurface truncate leading-tight">
+              {topMod?.shortName ?? '导数应用'}
+            </div>
+            <div className="text-[12px] text-onSurfaceVariant mt-0.5 tabular-nums">
+              最急需攻坚 · 薄弱 {topWeaknessPct}%
+            </div>
+          </M3RippleTile>
+
+          <M3RippleTile
+            onClick={() => setAlertModalOpen(true)}
+            className="bg-surfaceContainerLow rounded-[20px] p-4 min-h-[112px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="w-10 h-10 rounded-[14px] fl-badge-sky inline-flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </span>
+              <ChevronRight className="w-4 h-4 text-onSurfaceVariant shrink-0" />
+            </div>
+            <div className="mt-3 text-[20px] font-extrabold text-onSurface tabular-nums leading-tight">
+              {profile.prerequisiteAlerts.length} 项
+            </div>
+            <div className="text-[12px] text-onSurfaceVariant mt-0.5">前置溯源预警</div>
+          </M3RippleTile>
+        </div>
+
+        {/* 掌握度画像模块列表（零白线 SegmentedList） */}
+        <M3SegmentedList
+          title="掌握度画像"
+          trailing={<span className="text-[12px] text-onSurfaceVariant">按薄弱度排序</span>}
+        >
+          {sortedModules.map((mod) => {
+            const pct = Math.round(mod.avgMastery * 100);
+            const weaknessPct = Math.round(mod.weaknessScore * 100);
+            const badgeCls =
+              pct < 45 ? 'fl-badge-rose' : pct < 68 ? 'fl-badge-amber' : 'fl-badge-sage';
+            const barCls =
+              pct < 45
+                ? 'bg-[rgb(var(--sem-rose-fg))]'
+                : pct < 68
+                  ? 'bg-[rgb(var(--sem-amber-fg))]'
+                  : 'bg-[rgb(var(--sem-sage-fg))]';
+            return (
+              <M3SegmentedListItem
+                key={mod.moduleId}
+                title={
+                  <span className="truncate block">
+                    {mod.moduleId} {mod.moduleName}
+                  </span>
+                }
+                subtitle={
+                  <div className="space-y-1.5 mt-1">
+                    <div className="h-2 w-full rounded-full bg-surfaceContainerHighest overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-300 ease-m3 ${barCls}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <div className="text-[11px] text-onSurfaceVariant tabular-nums">
+                      错题 {mod.mistakeCount} 道 · 考纲权重 ~{mod.examWeight}分 · 掌握 {pct}%
+                    </div>
+                  </div>
+                }
+                trailing={
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums ${badgeCls}`}
+                  >
+                    薄弱 {weaknessPct}%
+                  </span>
+                }
+                showChevron
+                onClick={() =>
+                  onNavigateMistakes({ moduleId: mod.moduleId, statusFilter: 'all' })
+                }
+              />
+            );
+          })}
+        </M3SegmentedList>
+
+        {/* 前置溯源预警弹窗（M3ModalBottomSheet） */}
+        <M3ModalBottomSheet
+          open={alertModalOpen}
+          onClose={() => setAlertModalOpen(false)}
+          title="前置知识溯源隐患"
+          disableBackHandler
+        >
+          <div className="space-y-3">
+            <p className="text-[13px] text-onSurfaceVariant px-1 leading-relaxed">
+              共检测到 {profile.prerequisiteAlerts.length} 项基础前置薄弱隐患，点击条目可直接跳转对应知识点错题。
+            </p>
+            {profile.prerequisiteAlerts.length === 0 ? (
+              <div className="m3-block p-6 text-center text-[13px] text-onSurfaceVariant leading-relaxed">
+                暂无显著前置知识隐患。随着错题积累，系统会自动沿考纲前置依赖图谱排查隐患根源。
+              </div>
+            ) : (
+              <M3SegmentedList>
+                {profile.prerequisiteAlerts.map((al) => (
+                  <M3SegmentedListItem
+                    key={`mobile_alert_${al.rootKpId}_${al.triggeredByKpId}`}
+                    title={
+                      <span className="text-onSurface">
+                        {al.rootKpId} {al.rootKpName}
+                      </span>
+                    }
+                    subtitle={
+                      <div className="space-y-1 mt-0.5">
+                        <div className="text-[12px] text-onSurfaceVariant">
+                          关联错因源：{al.triggeredByKpId} {al.triggeredByKpName}
+                        </div>
+                        <div className="text-[12px] text-onSurfaceVariant leading-relaxed">
+                          {al.reason}
+                        </div>
+                      </div>
+                    }
+                    trailing={
+                      <span className="px-2.5 py-0.5 rounded-full fl-badge-rose text-[11px] font-semibold tabular-nums shrink-0">
+                        风险 {Math.round(al.riskScore * 100)}%
+                      </span>
+                    }
+                    showChevron
+                    onClick={() => jumpToAlertKp(al.rootKpId, al.triggeredByKpId)}
+                  />
+                ))}
+              </M3SegmentedList>
+            )}
+          </div>
+        </M3ModalBottomSheet>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">

@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Check, Search } from 'lucide-react';
+import { Check, ChevronDown, Search, X } from 'lucide-react';
+import { isAndroidApp } from '../utils/platform';
+import { M3RippleLayer, useM3Ripple } from './M3Ripple';
+import { M3ModalBottomSheet, M3SegmentedList, M3SegmentedListItem } from './PrismUI';
 
 export interface FlSelectOption {
   value: string;
@@ -12,24 +15,34 @@ interface FlSelectProps {
   options: FlSelectOption[];
   onChange: (value: string) => void;
   placeholder?: string;
+  title?: string;
+  leadingIcon?: React.ReactNode;
   searchable?: boolean;
+  mobileSheet?: boolean;
   className?: string;
 }
 
 /**
- * FlClash 风格自定义下拉选择器，彻底规避 Linux WebKitGTK 原生 <select> 白底发白问题。
+ * 跨平台选择器：
+ * - 桌面端（mobileSheet=false）：保持原有 FlClash 风格自定义下拉菜单（规避 WebKitGTK 原生 <select> 发白问题）
+ * - 手机端（mobileSheet=true）：启用 Material 3 Expressive 触发器 + M3ModalBottomSheet + Segmented List
  */
 export const FlSelect: React.FC<FlSelectProps> = ({
   value,
   options,
   onChange,
   placeholder = '请选择',
+  title,
+  leadingIcon,
   searchable = false,
+  mobileSheet,
   className = '',
 }) => {
+  const useMobileSheet = mobileSheet ?? isAndroidApp();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRipple = useM3Ripple();
 
   const selected = useMemo(
     () => options.find((o) => o.value === value),
@@ -48,7 +61,7 @@ export const FlSelect: React.FC<FlSelectProps> = ({
   }, [options, searchable, query]);
 
   useEffect(() => {
-    if (!open) return;
+    if (useMobileSheet || !open) return;
     const onOutside = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -56,7 +69,94 @@ export const FlSelect: React.FC<FlSelectProps> = ({
     };
     document.addEventListener('mousedown', onOutside);
     return () => document.removeEventListener('mousedown', onOutside);
-  }, [open]);
+  }, [useMobileSheet, open]);
+
+  const handleCloseSheet = () => {
+    setOpen(false);
+    setQuery('');
+  };
+
+  if (useMobileSheet) {
+    return (
+      <div className={className}>
+        <button
+          type="button"
+          onPointerDown={triggerRipple.onPointerDown}
+          onClick={() => setOpen(true)}
+          className="w-full min-h-[48px] rounded-[16px] bg-surfaceContainerHigh text-onSurface px-4 py-2.5 text-sm flex items-center justify-between gap-2 text-left m3-state"
+        >
+          <M3RippleLayer ripples={triggerRipple.ripples} />
+          <span className="relative z-10 flex items-center gap-2.5 min-w-0 flex-1">
+            {leadingIcon && <span className="shrink-0 text-onSurfaceVariant">{leadingIcon}</span>}
+            <span className={`truncate ${selected ? 'text-onSurface font-medium' : 'text-onSurfaceVariant'}`}>
+              {selected?.label ?? placeholder}
+            </span>
+          </span>
+          <ChevronDown className="relative z-10 w-5 h-5 text-onSurfaceVariant shrink-0" />
+        </button>
+
+        <M3ModalBottomSheet
+          open={open}
+          onClose={handleCloseSheet}
+          title={title || placeholder || '请选择'}
+        >
+          <div className="space-y-3">
+            {searchable && (
+              <div className="h-12 rounded-full bg-surfaceContainerHigh px-4 flex items-center gap-3">
+                <Search className="w-5 h-5 text-onSurfaceVariant shrink-0" />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="输入关键字搜索..."
+                  className="w-full bg-transparent text-sm text-onSurface placeholder:text-onSurfaceVariant focus:outline-none"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    onClick={() => setQuery('')}
+                    aria-label="清空搜索"
+                    className="w-10 h-10 -mr-2 rounded-full inline-flex items-center justify-center text-onSurfaceVariant m3-state"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            {filtered.length === 0 ? (
+              <div className="rounded-[24px] bg-surfaceContainer py-8 px-4 text-center text-[13px] text-onSurfaceVariant">
+                无匹配项
+              </div>
+            ) : (
+              <M3SegmentedList>
+                {filtered.map((opt) => {
+                  const active = opt.value === value;
+                  return (
+                    <M3SegmentedListItem
+                      key={opt.value}
+                      active={active}
+                      title={opt.label}
+                      subtitle={opt.hint}
+                      trailing={
+                        active ? (
+                          <Check className="w-5 h-5 text-onSecondaryContainer shrink-0" />
+                        ) : null
+                      }
+                      onClick={() => {
+                        onChange(opt.value);
+                        handleCloseSheet();
+                      }}
+                    />
+                  );
+                })}
+              </M3SegmentedList>
+            )}
+          </div>
+        </M3ModalBottomSheet>
+      </div>
+    );
+  }
 
   return (
     <div ref={rootRef} className={`relative ${className}`}>

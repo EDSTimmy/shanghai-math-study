@@ -164,7 +164,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
       role="dialog"
       aria-modal="true"
       className={`fixed inset-0 z-[120] flex flex-col select-none transition-opacity duration-200 ease-out ${
-        visible ? 'bg-black/92 opacity-100' : 'bg-black/0 opacity-0 pointer-events-none'
+        visible ? 'bg-black/90 opacity-100' : 'bg-black/0 opacity-0 pointer-events-none'
       }`}
     >
       {/* 顶部控制栏 */}
@@ -177,7 +177,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           <button
             type="button"
             onClick={() => applyScale(scale / 1.35)}
-            className="p-2 rounded-full bg-white/12 hover:bg-white/22 text-white fl-pressable"
+            className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white fl-pressable"
             title="缩小"
           >
             <ZoomOut className="w-4 h-4" />
@@ -185,7 +185,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           <button
             type="button"
             onClick={resetView}
-            className="px-2.5 py-1.5 rounded-full bg-white/12 hover:bg-white/22 text-xs font-semibold tabular-nums text-white fl-pressable inline-flex items-center gap-1"
+            className="px-2.5 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-xs font-semibold tabular-nums text-white fl-pressable inline-flex items-center gap-1"
             title="复位 100%"
           >
             <RotateCcw className="w-3 h-3" />
@@ -194,7 +194,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           <button
             type="button"
             onClick={() => applyScale(scale * 1.35)}
-            className="p-2 rounded-full bg-white/12 hover:bg-white/22 text-white fl-pressable"
+            className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white fl-pressable"
             title="放大"
           >
             <ZoomIn className="w-4 h-4" />
