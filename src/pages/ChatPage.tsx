@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowRight,
   BookOpen,
+  Camera,
   ChevronDown,
   ChevronUp,
+  ImagePlus,
   LayoutGrid,
   Loader2,
   Menu,
@@ -36,6 +38,7 @@ import { registerBackHandler } from '../utils/backNavigation';
 import { M3RippleLayer, useM3Ripple } from '../components/M3Ripple';
 import {
   ExpressiveScallopBadge,
+  M3ModalBottomSheet,
   M3SegmentedList,
   M3SegmentedListItem,
 } from '../components/PrismUI';
@@ -82,11 +85,31 @@ const M3ChatRippleChip: React.FC<
   );
 };
 
+const M3ChatRippleLabel: React.FC<
+  React.LabelHTMLAttributes<HTMLLabelElement> & { className?: string; innerClassName?: string }
+> = ({ className = '', innerClassName = 'flex flex-col items-center justify-center gap-1.5', children, onPointerDown, ...rest }) => {
+  const { ripples, onPointerDown: triggerRipple } = useM3Ripple();
+  return (
+    <label
+      {...rest}
+      onPointerDown={(e) => {
+        triggerRipple(e);
+        onPointerDown?.(e);
+      }}
+      className={`m3-state ${className}`}
+    >
+      <M3RippleLayer ripples={ripples} />
+      <span className={`relative z-10 ${innerClassName}`}>{children}</span>
+    </label>
+  );
+};
+
 interface ChatPageProps {
   aiSettings: AiSettings;
   sessions: ChatSession[];
   isTabActive: boolean;
   isMobilePortrait?: boolean;
+  isMobileApp?: boolean;
   mobileNavVisible?: boolean;
   externalTopBar?: boolean;
   externalActionRef?: React.MutableRefObject<{ openDrawer: () => void; newChat: () => void } | null>;
@@ -176,6 +199,7 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
   sessions,
   isTabActive,
   isMobilePortrait = false,
+  isMobileApp = false,
   mobileNavVisible = true,
   externalTopBar = false,
   externalActionRef,
@@ -196,6 +220,10 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
   const [drawerVisible, setDrawerVisible] = useState(false);
   const [drawerSearch, setDrawerSearch] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [attachSheetOpen, setAttachSheetOpen] = useState(false);
+  const cameraInputId = useId();
+  const galleryInputId = useId();
+  const useMobileAttachSheet = isMobilePortrait || isMobileApp;
 
   const [inputText, setInputText] = useState('');
   const [draftImages, setDraftImages] = useState<DraftChatImage[]>([]);
@@ -306,8 +334,20 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
   }, [pendingMistakeContext]);
 
   // 系统返回键：先关抽屉，再视情况恢复底部主菜单，最后交由全局回到概览
-  const navRef = useRef({ drawerOpen, pickerOpen, isMobilePortrait, mobileNavVisible });
-  navRef.current = { drawerOpen, pickerOpen, isMobilePortrait, mobileNavVisible };
+  const navRef = useRef({
+    drawerOpen,
+    pickerOpen,
+    attachSheetOpen,
+    isMobilePortrait,
+    mobileNavVisible,
+  });
+  navRef.current = {
+    drawerOpen,
+    pickerOpen,
+    attachSheetOpen,
+    isMobilePortrait,
+    mobileNavVisible,
+  };
   useEffect(() => {
     if (!isTabActive) return;
     const unregDrawer = registerBackHandler(104, () => {
@@ -318,7 +358,13 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
       return false;
     });
     const unregChat = registerBackHandler(65, () => {
-      if (navRef.current.pickerOpen || navRef.current.drawerOpen) return false;
+      if (
+        navRef.current.pickerOpen ||
+        navRef.current.drawerOpen ||
+        navRef.current.attachSheetOpen
+      ) {
+        return false;
+      }
       if (navRef.current.isMobilePortrait && !navRef.current.mobileNavVisible) {
         onToggleMobileNav?.(true);
         return true;
@@ -394,20 +440,29 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
   const handlePickImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
+    setAttachSheetOpen(false);
     if (files.length === 0) return;
+    const remaining = Math.max(0, 12 - draftImages.length);
+    if (remaining === 0) {
+      showToast('单条消息最多附带 12 张图片');
+      return;
+    }
     setErrorMsg('');
     try {
-      const next: DraftChatImage[] = [...draftImages];
-      for (const file of files.slice(0, 12)) {
+      const added: DraftChatImage[] = [];
+      for (const file of files.slice(0, remaining)) {
         const res = await compressImageFile(file, 1600, 0.88);
-        next.push({
+        added.push({
           id: `cimg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           dataUrl: res.dataUrl,
           data: res.base64,
           mimeType: res.mimeType,
         });
       }
-      setDraftImages(next);
+      if (added.length > 0) {
+        setDraftImages((prev) => [...prev, ...added].slice(0, 12));
+        showToast(`已添加 ${added.length} 张图片`);
+      }
     } catch (err) {
       setErrorMsg(`添加图片失败: ${formatErrorMessage(err)}`);
     }
@@ -1262,20 +1317,14 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
                         <LayoutGrid className="w-5 h-5" />
                       </M3ChatIconButton>
 
-                      <label
+                      <M3ChatIconButton
+                        onClick={() => setAttachSheetOpen(true)}
                         aria-label="添加图片"
-                        className="w-12 h-12 rounded-full text-onSurfaceVariant flex items-center justify-center cursor-pointer m3-state shrink-0"
                         title="添加图片"
+                        className="w-12 h-12 rounded-full text-onSurfaceVariant flex items-center justify-center shrink-0"
                       >
                         <Plus className="w-5 h-5" />
-                        <input
-                          type="file"
-                          accept="image/*"
-                          multiple
-                          className="hidden"
-                          onChange={handlePickImages}
-                        />
-                      </label>
+                      </M3ChatIconButton>
 
                       <M3ChatRippleChip
                         onClick={() => setPickerOpen(true)}
@@ -1396,19 +1445,25 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
                       </button>
                     )}
 
-                    <label
-                      className="w-8 h-8 rounded-full hover:bg-[rgb(var(--fl-block-bg))] text-onSurfaceVariant flex items-center justify-center cursor-pointer fl-pressable shrink-0"
-                      title="添加图片"
-                    >
-                      <Plus className="w-5 h-5" />
-                      <input
-                        type="file"
-                        accept="image/*"
-                        multiple
-                        className="hidden"
-                        onChange={handlePickImages}
-                      />
-                    </label>
+                    {useMobileAttachSheet ? (
+                      <button
+                        type="button"
+                        onClick={() => setAttachSheetOpen(true)}
+                        aria-label="添加图片"
+                        className="w-8 h-8 rounded-full hover:bg-[rgb(var(--fl-block-bg))] text-onSurfaceVariant flex items-center justify-center cursor-pointer fl-pressable shrink-0"
+                        title="添加图片"
+                      >
+                        <Plus className="w-5 h-5" />
+                      </button>
+                    ) : (
+                      <label
+                        htmlFor={galleryInputId}
+                        className="w-8 h-8 rounded-full hover:bg-[rgb(var(--fl-block-bg))] text-onSurfaceVariant flex items-center justify-center cursor-pointer fl-pressable shrink-0"
+                        title="添加图片"
+                      >
+                        <Plus className="w-5 h-5" />
+                      </label>
+                    )}
 
                     <button
                       type="button"
@@ -1455,6 +1510,62 @@ const ChatPageInner: React.FC<ChatPageProps> = ({
       </div>
 
       {geminiDrawer}
+
+      <input
+        id={cameraInputId}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={handlePickImages}
+      />
+      <input
+        id={galleryInputId}
+        type="file"
+        accept="image/*"
+        multiple
+        className="hidden"
+        onChange={handlePickImages}
+      />
+
+      <M3ModalBottomSheet
+        open={attachSheetOpen}
+        onClose={() => setAttachSheetOpen(false)}
+        title="添加图片"
+        zIndexClass="z-[115]"
+      >
+        <div className="space-y-4 pb-2">
+          <div className="grid grid-cols-2 gap-3">
+            <M3ChatRippleLabel
+              htmlFor={cameraInputId}
+              onClick={() => setAttachSheetOpen(false)}
+              innerClassName="flex flex-col items-center justify-center gap-1.5 text-center"
+              className="min-h-[108px] py-4 px-3 rounded-[24px] bg-primaryContainer text-onPrimaryContainer flex flex-col items-center justify-center cursor-pointer"
+            >
+              <Camera className="w-6 h-6" />
+              <span className="text-[14px] font-bold">
+                {draftImages.length > 0 ? '继续拍照' : '拍照上传'}
+              </span>
+              <span className="text-[11px] opacity-80">调用相机即拍即问</span>
+            </M3ChatRippleLabel>
+
+            <M3ChatRippleLabel
+              htmlFor={galleryInputId}
+              onClick={() => setAttachSheetOpen(false)}
+              innerClassName="flex flex-col items-center justify-center gap-1.5 text-center"
+              className="min-h-[108px] py-4 px-3 rounded-[24px] bg-secondaryContainer text-onSecondaryContainer flex flex-col items-center justify-center cursor-pointer"
+            >
+              <ImagePlus className="w-6 h-6" />
+              <span className="text-[14px] font-bold">相册选图</span>
+              <span className="text-[11px] opacity-80">支持多张同时选择</span>
+            </M3ChatRippleLabel>
+          </div>
+
+          <p className="text-[12px] text-onSurfaceVariant text-center">
+            已添加 {draftImages.length} / 12 张图片，将随本条消息一并发送
+          </p>
+        </div>
+      </M3ModalBottomSheet>
 
       <ModelCascadePicker
         open={pickerOpen}

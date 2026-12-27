@@ -1975,6 +1975,7 @@ export function App() {
         sessions={snapshot.chatSessions ?? []}
         isTabActive={chatTabActive}
         isMobilePortrait={!isLandscapeOrTablet}
+        isMobileApp={isAndroid}
         mobileNavVisible={chatMobileNavVisible}
         externalTopBar={isAndroid && !isLandscapeOrTablet}
         externalActionRef={chatActionRef}

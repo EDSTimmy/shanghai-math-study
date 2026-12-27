@@ -1633,4 +1633,31 @@ describe('手机端 Material 3 Expressive 动态色彩与源码规范', () => {
     expect(appSrc).toContain('openChatComposerOnEnterRef');
     expect(chatSrc).toContain('mobileNavVisible = true');
   });
+
+  it('移动端对话板块提供常驻拍照与相册双输入并通过 M3ModalBottomSheet 选择', async () => {
+    const fsSpec = 'node:' + 'fs';
+    const pathSpec = 'node:' + 'path';
+    const urlSpec = 'node:' + 'url';
+    const fs = (await import(/* @vite-ignore */ fsSpec)) as {
+      readFileSync: (file: string, enc: string) => string;
+    };
+    const path = (await import(/* @vite-ignore */ pathSpec)) as {
+      join: (...parts: string[]) => string;
+    };
+    const url = (await import(/* @vite-ignore */ urlSpec)) as {
+      fileURLToPath: (u: URL) => string;
+    };
+
+    const srcDir = url.fileURLToPath(new URL('..', import.meta.url));
+    const appSrc = fs.readFileSync(path.join(srcDir, 'App.tsx'), 'utf8');
+    const chatSrc = fs.readFileSync(path.join(srcDir, 'pages', 'ChatPage.tsx'), 'utf8');
+
+    expect(appSrc).toContain('isMobileApp={isAndroid}');
+    expect(chatSrc).toContain('capture="environment"');
+    expect(chatSrc).toContain('M3ModalBottomSheet');
+    expect(chatSrc).toContain('拍照上传');
+    expect(chatSrc).toContain('相册选图');
+    expect(chatSrc).toContain('id={cameraInputId}');
+    expect(chatSrc).toContain('id={galleryInputId}');
+  });
 });
